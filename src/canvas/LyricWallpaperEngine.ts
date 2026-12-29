@@ -249,14 +249,10 @@ export class LyricWallpaperEngine {
   private blurredCover: HTMLCanvasElement | null = null;
   private lastCoverKey = '';
 
-  // Smooth motorized Lens rack-focus tracking state
+  // Smooth optical focus center for vignette & subtle halation bloom (no tracking box)
   private focusX = 640;
   private focusY = 360;
-  private focusW = 140;
-  private focusH = 68;
   private focusInitialized = false;
-  private lastFocusWordKey = '';
-  private focusLock = 1;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -438,7 +434,6 @@ export class LyricWallpaperEngine {
       ctx.fillStyle = '#050814';
       ctx.fillText(box.text, box.x, box.y);
 
-      // Subtle active white syllable shine sweep over the badge text
       if (!isIntro && isWordActive) {
         frontierX = box.x + box.width * wordProgress;
         frontierY = box.y;
@@ -608,42 +603,27 @@ export class LyricWallpaperEngine {
 
   /**
    * Minimal authentic prime camera-lens optical pass:
-   * fast aperture edge vignette, whisper-soft halation bloom near focus plane,
-   * and delicate corner autofocus L-brackets smoothly tracking the active word.
-   * Zero boxes, zero center circles.
+   * fast aperture edge vignette, top/bottom edge softening veils,
+   * and whisper-soft halation bloom near focus plane — no tracking box or brackets.
    */
   private renderLensOptics(
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
     dt: number,
-    targetBox: PosterWordBox | null,
-    isIntro: boolean
+    targetBox: PosterWordBox | null
   ): void {
     const tx = targetBox ? targetBox.centerX : w * 0.5;
     const ty = targetBox ? targetBox.centerY : h * 0.47;
-    const tw = targetBox ? Math.max(46, targetBox.width * 1.06) : 140;
-    const th = targetBox ? Math.max(30, targetBox.fontSize * 0.92) : 64;
-
-    const wordKey = targetBox ? `${targetBox.wordIndex}:${targetBox.text}` : 'intro';
-    if (wordKey !== this.lastFocusWordKey) {
-      this.lastFocusWordKey = wordKey;
-      this.focusLock = 0;
-    }
-    this.focusLock = Math.min(1, this.focusLock + dt * 3.8);
 
     if (!this.focusInitialized) {
       this.focusX = tx;
       this.focusY = ty;
-      this.focusW = tw;
-      this.focusH = th;
       this.focusInitialized = true;
     } else {
       const k = 1 - Math.exp(-dt * 9.5);
       this.focusX += (tx - this.focusX) * k;
       this.focusY += (ty - this.focusY) * k;
-      this.focusW += (tw - this.focusW) * k;
-      this.focusH += (th - this.focusH) * k;
     }
 
     // 1. Subtle prime aperture edge vignette centered near active focus plane
@@ -677,7 +657,7 @@ export class LyricWallpaperEngine {
     ctx.fillStyle = botVeil;
     ctx.fillRect(0, h * 0.86, w, h);
 
-    // 4. Whisper-soft coated glass halation bloom at focal point
+    // 3. Whisper-soft coated glass halation bloom at focal point
     ctx.globalCompositeOperation = 'lighter';
     const halR = Math.max(120, Math.min(w, h) * 0.24);
     const hal = ctx.createRadialGradient(this.focusX, this.focusY, 0, this.focusX, this.focusY, halR);
@@ -688,43 +668,6 @@ export class LyricWallpaperEngine {
     ctx.beginPath();
     ctx.arc(this.focusX, this.focusY, halR, 0, Math.PI * 2);
     ctx.fill();
-
-    // 5. Delicate 4-corner autofocus L-brackets smoothly tracking the active word (never a box)
-    if (!isIntro && targetBox) {
-      ctx.globalCompositeOperation = 'source-over';
-      const easeLock = 1 - Math.pow(1 - this.focusLock, 3);
-      const breath = (1 - easeLock) * 6;
-      const padX = 16 + breath;
-      const padY = 10 + breath * 0.7;
-      const left = this.focusX - this.focusW * 0.5 - padX;
-      const right = this.focusX + this.focusW * 0.5 + padX;
-      const top = this.focusY - this.focusH * 0.5 - padY;
-      const bottom = this.focusY + this.focusH * 0.5 + padY;
-      const tick = 10;
-
-      ctx.strokeStyle = this.coverTheme.softHex;
-      ctx.globalAlpha = 0.24 + (1 - easeLock) * 0.36;
-      ctx.lineWidth = 1.25;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      // Top-left
-      ctx.moveTo(left, top + tick);
-      ctx.lineTo(left, top);
-      ctx.lineTo(left + tick, top);
-      // Top-right
-      ctx.moveTo(right - tick, top);
-      ctx.lineTo(right, top);
-      ctx.lineTo(right, top + tick);
-      // Bottom-right
-      ctx.moveTo(right, bottom - tick);
-      ctx.lineTo(right, bottom);
-      ctx.lineTo(right - tick, bottom);
-      // Bottom-left
-      ctx.moveTo(left + tick, bottom);
-      ctx.lineTo(left, bottom);
-      ctx.lineTo(left, bottom - tick);
-      ctx.stroke();
-    }
 
     ctx.restore();
   }
@@ -752,7 +695,6 @@ export class LyricWallpaperEngine {
     fy: number;
     lh: number;
     activeWordBox: PosterWordBox | null;
-    isIntro: boolean;
   } {
     const isIntro = activeIndex === -1;
     const centerX = w * 0.5;
@@ -815,7 +757,7 @@ export class LyricWallpaperEngine {
       ctx.restore();
     }
 
-    // Minimal eyebrow above the square frame
+    // Minimal eyebrow above the square frame (track metadata or section label — never duplicate lyrics)
     const eyebrowText = isIntro
       ? `${track.title} · ${track.artist}`
       : line.isPeak && line.sectionLabel
@@ -897,7 +839,7 @@ export class LyricWallpaperEngine {
     }
 
     ctx.restore();
-    return { hasFrontier, fx, fy, lh, activeWordBox, isIntro };
+    return { hasFrontier, fx, fy, lh, activeWordBox };
   }
 
   /**
@@ -1316,7 +1258,7 @@ export class LyricWallpaperEngine {
             true
           );
           frontier = { hasFrontier: res.hasFrontier, fx: res.fx, fy: res.fy, lh: res.lh };
-          this.renderLensOptics(ctx, w, h, dt, res.activeWordBox, res.isIntro);
+          this.renderLensOptics(ctx, w, h, dt, res.activeWordBox);
         } else {
           const res = this.renderSquarePoster(
             ctx,
@@ -1336,8 +1278,8 @@ export class LyricWallpaperEngine {
         }
       }
     } else if (settings.layout === 'lens') {
-      // Keep the subtle square optical vignette active during Live Bridge standby
-      this.renderLensOptics(ctx, w, h, dt, null, true);
+      // Keep the subtle optical vignette active during Live Bridge standby
+      this.renderLensOptics(ctx, w, h, dt, null);
     }
 
     // 4. Restrained atmospheric frontier particles (trailing off sung syllables)
