@@ -18,6 +18,7 @@ import type {
 } from './types/lyrics';
 import { DEMO_TRACKS, enrichTrack } from './utils/demoTracks';
 import { parseBestLyrics } from './utils/lyricsParser';
+import { resolveTrackFromResponse } from './utils/rawLyricsToTrack';
 import { MODE_MAP } from './utils/moods';
 import { deriveThemeFromTitle, type CoverTheme } from './utils/coverPalette';
 import { BeatEngine } from './audio/beatEngine';
@@ -298,11 +299,12 @@ export default function App() {
           }),
         });
         const data = await res.json();
-        if (!res.ok || !data?.track) {
+        const resolved = res.ok ? resolveTrackFromResponse(data) : null;
+        if (!res.ok || !resolved) {
           setToastError(data?.error || 'Could not load lyrics for that song.');
           return;
         }
-        applyTrack(data.track as SongTrack, 0, true);
+        applyTrack(resolved, 0, true);
       } catch {
         setToastError('Network error while loading lyrics.');
       } finally {
@@ -499,7 +501,7 @@ export default function App() {
 
   const handleLiveStateReceived = useCallback((payload: LiveBridgePayload) => {
     setLivePayload(payload);
-    const incoming = payload.track ?? null;
+    const incoming = resolveTrackFromResponse(payload);
     if (!incoming) {
       setLiveTrack(null);
       setIsPlaying(false);

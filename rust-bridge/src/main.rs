@@ -1,4 +1,6 @@
+mod lyrics;
 mod media;
+mod server;
 
 use clap::Parser;
 use media::NowPlaying;
@@ -11,20 +13,32 @@ use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Error as WsError, Message};
 
-/// Standalone 2-way Rust WebSocket bridge for Lyricframe /live.
+/// All-in-one standalone Rust server, 2-way WebSocket hub, lyrics API proxy & OS media bridge for Lyricframe.
 #[derive(Parser, Debug)]
 #[command(name = "lyricframe-bridge", version, about)]
 struct Cli {
-    /// Base URL of your running Lyricframe app (use your hosted https:// URL if not running locally)
-    #[arg(long, default_value = "http://localhost:3000")]
-    url: String,
+    /// Host interface to bind in standalone server mode (default: localhost only)
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
 
-    /// Optional Bearer token matching LIVE_BRIDGE_TOKEN on the server
+    /// Port to serve the website, REST API, and 2-way WebSocket in standalone mode
+    #[arg(long, default_value_t = 3000)]
+    port: u16,
+
+    /// Folder containing the built website files (falls back to ./dist if missing)
+    #[arg(long, default_value = "site")]
+    site_dir: String,
+
+    /// Optional remote Lyricframe URL to connect to as a 2-way WebSocket bridge client instead of hosting locally
+    #[arg(long, alias = "url")]
+    remote: Option<String>,
+
+    /// Optional Bearer token matching LIVE_BRIDGE_TOKEN
     #[arg(long, env = "LIVE_BRIDGE_TOKEN")]
     token: Option<String>,
 
     /// Polling interval in milliseconds when watching active media players
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 800)]
     interval: u64,
 
     /// Send a specific song title directly via HTTP and exit
@@ -79,7 +93,7 @@ fn push_track_http(
     let mut req = agent
         .post(endpoint)
         .set("Content-Type", "application/json")
-        .set("User-Agent", "lyricframe-bridge-rust/2.0");
+        .set("User-Agent", "lyricframe-bridge-rust/3.0");
 
     if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -179,9 +193,7 @@ fn run_websocket_session(
                             Some("request_sync") => {
                                 force_full_sync = true;
                             }
-                            Some("ack") => {
-                                // Instant server acknowledgement received
-                            }
+                            Some("ack") => {}
                             Some("error") => {
                                 eprintln!("Server notice: {val}");
                             }
@@ -252,52 +264,56 @@ fn run_websocket_session(
 
 fn main() {
     let cli = Cli::parse();
-    let base_url = match validate_base_url(&cli.url) {
-        Ok(url) => url,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            std::process::exit(1);
-        }
-    };
-    let http_endpoint = format!("{base_url}/api/live/update");
-    let ws_url = to_ws_url(&base_url);
+    let poll_every = Duration::from_millis(cli.interval.max(400));
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
-
-    // Direct manual push mode (--track "...")
-    if let Some(title) = cli.track {
-        let payload = NowPlaying {
-            title: title.trim().to_string(),
-            artist: cli.artist.trim().to_string(),
-            album: cli.album.clone(),
-            position_ms: cli.position_ms,
-            duration_ms: None,
-            is_playing: !cli.paused,
-            source: "Rust CLI Push".to_string(),
-        };
-        match push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &payload) {
-            Ok(()) => {
-                println!(
-                    "Pushed: {} {}",
-                    payload.title,
-                    if payload.artist.is_empty() {
-                        String::new()
-                    } else {
-                        format!("— {}", payload.artist)
-                    }
-                );
-            }
-            Err(err) => {
-                eprintln!("Push failed: {err}");
+    // Direct manual push mode (--track "...") or single detection push (--once)
+    if cli.track.is_some() || cli.once {
+        let target_base = cli
+            .remote
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", cli.port));
+        let base_url = match validate_base_url(&target_base) {
+            Ok(url) => url,
+            Err(msg) => {
+                eprintln!("error: {msg}");
                 std::process::exit(1);
             }
-        }
-        return;
-    }
+        };
+        let http_endpoint = format!("{base_url}/api/live/update");
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .build();
 
-    if cli.once {
+        if let Some(title) = cli.track {
+            let payload = NowPlaying {
+                title: title.trim().to_string(),
+                artist: cli.artist.trim().to_string(),
+                album: cli.album.clone(),
+                position_ms: cli.position_ms,
+                duration_ms: None,
+                is_playing: !cli.paused,
+                source: "Rust CLI Push".to_string(),
+            };
+            match push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &payload) {
+                Ok(()) => {
+                    println!(
+                        "Pushed: {} {}",
+                        payload.title,
+                        if payload.artist.is_empty() {
+                            String::new()
+                        } else {
+                            format!("— {}", payload.artist)
+                        }
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Push failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+
         if let Some(current) = media::detect_now_playing() {
             match push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &current) {
                 Ok(()) => println!("[SENT] {} — {}", current.title, current.artist),
@@ -312,22 +328,48 @@ fn main() {
         return;
     }
 
-    println!("Lyricframe Rust 2-Way Bridge starting -> {ws_url}");
-    let poll_every = Duration::from_millis(cli.interval.max(400));
-    let mut backoff_secs = 1u64;
+    // Optional remote push-to-cloud 2-way WebSocket client mode (--remote https://...)
+    if let Some(remote_url) = cli.remote {
+        let base_url = match validate_base_url(&remote_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(1);
+            }
+        };
+        let http_endpoint = format!("{base_url}/api/live/update");
+        let ws_url = to_ws_url(&base_url);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .build();
 
-    loop {
-        match run_websocket_session(&ws_url, cli.token.as_deref(), poll_every) {
-            Ok(()) => break,
-            Err(err) => {
-                eprintln!("Socket disconnected ({err}). Reconnecting in {backoff_secs}s...");
-                // Also try a fast HTTP push once if a song is active so nothing is missed
-                if let Some(current) = media::detect_now_playing() {
-                    let _ = push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &current);
+        println!("Lyricframe Rust 2-Way Bridge starting -> {ws_url}");
+        let mut backoff_secs = 1u64;
+        loop {
+            match run_websocket_session(&ws_url, cli.token.as_deref(), poll_every) {
+                Ok(()) => break,
+                Err(err) => {
+                    eprintln!("Socket disconnected ({err}). Reconnecting in {backoff_secs}s...");
+                    if let Some(current) = media::detect_now_playing() {
+                        let _ = push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &current);
+                    }
+                    thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(10);
                 }
-                thread::sleep(Duration::from_secs(backoff_secs));
-                backoff_secs = (backoff_secs * 2).min(10);
             }
         }
+        return;
+    }
+
+    // Default: All-in-one standalone Rust server serving ./site + /ws/live + /api/* + OS media watcher
+    if let Err(err) = server::run_standalone_server(
+        &cli.host,
+        cli.port,
+        &cli.site_dir,
+        poll_every,
+        cli.token,
+    ) {
+        eprintln!("Server failed: {err}");
+        std::process::exit(1);
     }
 }

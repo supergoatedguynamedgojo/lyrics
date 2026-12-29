@@ -23,6 +23,7 @@ import {
   computeWordLensFocus,
   partitionWordsIntoRows,
 } from './posterLayout';
+import { buildTrackFromRawLyrics, resolveTrackFromResponse } from './rawLyricsToTrack';
 
 test('splitWordIntoSyllables preserves full word reconstruction', () => {
   const words = ['constellation', 'burning', 'fire', 'water', 'ocean', 'shine', 'a'];
@@ -247,4 +248,37 @@ test('computeConstellationPath plots words sequentially across the sky', () => {
   for (let i = 1; i < nodes.length; i++) {
     assert.ok(nodes[i].starX > nodes[i - 1].starX, 'Expected left-to-right singing order');
   }
+});
+
+test('buildTrackFromRawLyrics converts raw Rust NetEase YRC payload into syllable-synced SongTrack', () => {
+  const yrc = [
+    '[1000,3000](1000,300,0)Star(1300,350,0)light (1650,400,0)falls',
+    '[4200,2800](4200,400,0)Through (4600,400,0)the (5000,600,0)glass',
+  ].join('\n');
+
+  const track = buildTrackFromRawLyrics({
+    title: 'Starlight Glass',
+    artist: 'Test Artist',
+    durationMs: 120_000,
+    source: 'NetEase YRC',
+    yrc,
+  });
+
+  assert.ok(track);
+  assert.equal(track.syncTier, 'syllable');
+  assert.equal(track.source, 'NetEase YRC');
+  assert.equal(track.lines.length, 2);
+  assert.equal(track.lines[0].words[0].syllables.length, 2);
+
+  const viaResolver = resolveTrackFromResponse({
+    track: null,
+    rawLyrics: {
+      title: 'Starlight Glass',
+      artist: 'Test Artist',
+      durationMs: 120_000,
+      yrc,
+    },
+  });
+  assert.ok(viaResolver);
+  assert.equal(viaResolver.syncTier, 'syllable');
 });

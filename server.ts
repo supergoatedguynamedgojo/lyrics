@@ -637,6 +637,21 @@ const sendRustBridgeZip: express.RequestHandler = (_req, res) => {
 app.get('/api/live/rust-bridge', sendRustBridgeZip);
 app.get('/api/live/script', sendRustBridgeZip);
 
+app.get('/api/live/site-bundle', (_req, res) => {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+    res.status(404).json({
+      error: 'Built website bundle (dist/) not found. Run npm run build first.',
+    });
+    return;
+  }
+  const zipBuf = buildDirectoryZip(distDir, 'site');
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="site.zip"');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(zipBuf);
+});
+
 // -----------------------------------------------------------------------------
 // Static / Vite Integration
 // -----------------------------------------------------------------------------

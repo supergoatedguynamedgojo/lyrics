@@ -122,6 +122,19 @@ export interface LiveBridgePayload {
   status?: 'idle' | 'fetching' | 'ready' | 'error';
   updatedAt: number;
   track?: SongTrack | null;
+  rawLyrics?: {
+    title: string;
+    artist?: string;
+    album?: string;
+    durationMs?: number;
+    artworkUrl?: string;
+    previewUrl?: string;
+    source?: string;
+    yrc?: string | null;
+    enhancedLrc?: string | null;
+    lrc?: string | null;
+    plain?: string | null;
+  } | null;
   error?: string | null;
 }
 

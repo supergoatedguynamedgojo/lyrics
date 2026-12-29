@@ -67,8 +67,8 @@ export function LiveBridgePage({
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const crossCompileCmd = `rustup target add x86_64-pc-windows-gnu && cargo build --release --target x86_64-pc-windows-gnu`;
-  const runCommand = `.\\lyricframe-bridge.exe --url ${origin}`;
-  const cliPushCmd = `.\\lyricframe-bridge.exe --url ${origin} --track "Starlight Meridian" --artist "Kaelen North"`;
+  const runCommand = `.\\lyricframe-bridge.exe`;
+  const remoteCommand = `.\\lyricframe-bridge.exe --remote ${origin}`;
 
   // 2-way realtime WebSocket connection (/ws/live?role=browser)
   useEffect(() => {
@@ -375,22 +375,32 @@ export function LiveBridgePage({
               {fetchError && <p className="text-xs text-rose-300 leading-relaxed">{fetchError}</p>}
             </section>
 
-            {/* Standalone Rust CLI Bundle Download */}
+            {/* Standalone Rust All-in-One Server + site.zip Download */}
             <section className="space-y-3 border-t border-white/8 pt-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-medium text-slate-200">Windows PowerShell Command</h3>
-                <a
-                  href="/api/live/rust-bridge"
-                  download="lyricframe-bridge-rust.zip"
-                  style={{ color: 'var(--lf-accent)' }}
-                  className="flex items-center gap-1.5 text-xs font-medium hover:opacity-85 transition-opacity whitespace-nowrap"
-                >
-                  <Download size={13} />
-                  <span>Download .zip</span>
-                </a>
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-slate-200">All-in-One Local Rust App</h3>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href="/api/live/rust-bridge"
+                    download="lyricframe-bridge-rust.zip"
+                    style={{ color: 'var(--lf-accent)' }}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs font-medium transition-colors whitespace-nowrap"
+                  >
+                    <Download size={13} />
+                    <span>Rust bridge .zip</span>
+                  </a>
+                  <a
+                    href="/api/live/site-bundle"
+                    download="site.zip"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap"
+                  >
+                    <Download size={13} />
+                    <span>site.zip (web build)</span>
+                  </a>
+                </div>
               </div>
               <p className="text-xs text-slate-400 leading-relaxed">
-                PowerShell requires <code className="text-slate-200">.\</code> before local executables. Connects to <code className="text-slate-200">/ws/live?role=bridge</code> for instant 2-way sync without timeouts.
+                Put the unzipped <code className="text-slate-200">site\</code> folder beside <code className="text-slate-200">lyricframe-bridge.exe</code>, run it in PowerShell, and open <code className="text-slate-200">http://127.0.0.1:3000/live</code>. Rust serves the site, hosts the 2-way WebSocket, proxies lyrics/artwork, and watches your media player.
               </p>
 
               <div className="rounded-xl bg-black/55 border border-white/10 p-3 font-mono text-[11px] text-neutral-200 flex items-center justify-between gap-2">
@@ -406,9 +416,9 @@ export function LiveBridgePage({
               </div>
 
               <div className="text-[11px] text-neutral-400 space-y-1.5 leading-relaxed">
-                <div>One-shot manual push from PowerShell:</div>
+                <div>Or connect to this hosted preview instead:</div>
                 <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
-                  {cliPushCmd}
+                  {remoteCommand}
                 </pre>
                 <div>Cross-compile for Windows (.exe):</div>
                 <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
