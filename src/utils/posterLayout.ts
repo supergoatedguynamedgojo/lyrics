@@ -2,6 +2,16 @@ import type { LyricLine, LyricWord } from '../types/lyrics';
 
 export type PosterWordRole = 'small' | 'body' | 'accent' | 'hero' | 'boxed';
 
+export type WordGlyphKind =
+  | 'clock'
+  | 'heart'
+  | 'flame'
+  | 'star'
+  | 'note'
+  | 'drop'
+  | 'moon'
+  | 'sun';
+
 export interface PosterWordBox {
   wordIndex: number;
   word: LyricWord;
@@ -70,6 +80,39 @@ export function cleanWordToken(raw: string): string {
 }
 
 /**
+ * Maps iconic lyric words to a minimalist solid vector glyph displayed beside
+ * the hero word in Lens mode (e.g. clock beside "time", note beside "song").
+ */
+export function matchWordGlyph(raw: string): WordGlyphKind | null {
+  const c = cleanWordToken(raw);
+  if (/^(time|times|clock|hour|hours|minute|minutes|second|seconds|wait|waiting|late|forever|moment|always)$/.test(c)) {
+    return 'clock';
+  }
+  if (/^(love|loved|loving|heart|hearts|heartbeat|baby|kiss|soul|feel|feeling)$/.test(c)) {
+    return 'heart';
+  }
+  if (/^(fire|flame|flames|burn|burning|heat|ember|embers|ash|ashes|smoke|blaze|hot)$/.test(c)) {
+    return 'flame';
+  }
+  if (/^(star|stars|starlight|sky|skies|galaxy|constellation|shine|shining|bright|spark|sparks)$/.test(c)) {
+    return 'star';
+  }
+  if (/^(song|songs|music|sing|singing|melody|sound|beat|beats|dance|dancing|radio|voice)$/.test(c)) {
+    return 'note';
+  }
+  if (/^(rain|raining|ocean|water|wave|waves|tide|tides|river|tears|tear|cry|drown|sea|blue)$/.test(c)) {
+    return 'drop';
+  }
+  if (/^(moon|midnight|night|nights|dream|dreams|dreaming|sleep|dark|shadow|shadows)$/.test(c)) {
+    return 'moon';
+  }
+  if (/^(sun|sunlight|dawn|morning|gold|golden|glow|glowing|light|lights|day)$/.test(c)) {
+    return 'sun';
+  }
+  return null;
+}
+
+/**
  * Splits words in strict reading order into balanced poster rows
  * matching the iconic multi-line square compositions (e.g. `the / song / Every`).
  */
@@ -111,15 +154,25 @@ export function assignWordRoles(
   if (n === 0) return [];
   if (n === 1) return ['hero'];
 
+  // Emotional / memorable words get a natural emphasis boost inside the square
+  const EMPHASIS_WORDS = new Set([
+    'love', 'fire', 'flame', 'heart', 'night', 'light', 'stars', 'star', 'sky',
+    'ocean', 'rain', 'stay', 'home', 'burn', 'shine', 'glow', 'dream', 'time',
+    'life', 'soul', 'eyes', 'forever', 'always', 'never', 'alive', 'free', 'rise',
+    'fall', 'gold', 'golden', 'midnight', 'heaven', 'dark', 'bright', 'echo', 'lost',
+  ]);
+
   let heroIdx = 0;
   let bestScore = -1;
   const scores = words.map((w, idx) => {
     const clean = cleanWordToken(w.text);
     const isConn = CONNECTOR_WORDS.has(clean);
+    const isEmph = EMPHASIS_WORDS.has(clean);
     const len = clean.length;
     const dur = Math.max(80, w.endMs - w.startMs);
-    const posBias = idx > 0 && idx < n - 1 ? 1.6 : 0.8;
-    const score = (isConn ? -8 : 0) + len * 1.45 + Math.min(4, dur / 450) + posBias;
+    const posBias = idx > 0 && idx < n - 1 ? 1.8 : 0.9;
+    const emphBoost = isEmph ? 4.2 : 0;
+    const score = (isConn ? -10 : 0) + len * 1.4 + Math.min(4.5, dur / 420) + posBias + emphBoost;
     if (score > bestScore) {
       bestScore = score;
       heroIdx = idx;
@@ -199,9 +252,9 @@ export function computeSquareWordLayout(
     const hasHero = items.some((it) => it.role === 'hero');
     const rowBaseSize =
       hasHero
-        ? safeBox * (items.length === 1 ? 0.34 : 0.25)
+        ? safeBox * (items.length === 1 ? 0.37 : 0.27)
         : items.length === 1
-          ? safeBox * (items[0].role === 'small' ? 0.13 : items[0].role === 'boxed' ? 0.19 : 0.21)
+          ? safeBox * (items[0].role === 'small' ? 0.125 : items[0].role === 'boxed' ? 0.19 : 0.21)
           : safeBox * (rowsIndexed.length >= 4 ? 0.145 : 0.175);
 
     const sized = items.map((it) => {
@@ -211,26 +264,26 @@ export function computeSquareWordLayout(
       let scaleX = 1.0;
 
       if (it.role === 'hero') {
-        mult = items.length === 1 ? 1.12 : 1.08;
+        mult = items.length === 1 ? 1.2 : 1.16;
         weight = 900;
-        scaleX = 1.03;
+        scaleX = 1.04;
       } else if (it.role === 'boxed') {
         mult = 0.88;
         weight = 800;
         italic = true;
         scaleX = 0.99;
       } else if (it.role === 'accent') {
-        mult = items.length === 1 ? 0.92 : 0.9;
+        mult = items.length === 1 ? 0.96 : 0.94;
         weight = 800;
         italic = true;
-        scaleX = 1.0;
+        scaleX = 1.01;
       } else if (it.role === 'small') {
-        mult = items.length === 1 ? 0.72 : 0.56;
+        mult = items.length === 1 ? 0.66 : 0.5;
         weight = 600;
         italic = false;
-        scaleX = 0.97;
+        scaleX = 0.96;
       } else {
-        mult = 0.84 + (it.idx % 2) * 0.08;
+        mult = 0.82 + (it.idx % 2) * 0.08;
         weight = 700;
         italic = false;
         scaleX = 0.96 + ((it.idx * 7) % 5) * 0.025;
@@ -243,10 +296,18 @@ export function computeSquareWordLayout(
     });
 
     // Fit row horizontally cleanly inside 94% of square width
+    const glyphExtra = (s: { role: PosterWordRole; word: LyricWord }) =>
+      allowBoxed && s.role === 'hero' && matchWordGlyph(s.word.text) ? 0.92 : 0;
     const gapRaw = Math.max(10, rowBaseSize * 0.24);
     const totalRawW =
-      sized.reduce((sum, s) => sum + s.rawW + (s.role === 'boxed' ? s.rawFont * 0.42 : 0), 0) +
-      Math.max(0, sized.length - 1) * gapRaw;
+      sized.reduce(
+        (sum, s) =>
+          sum +
+          s.rawW +
+          (s.role === 'boxed' ? s.rawFont * 0.44 : 0) +
+          glyphExtra(s) * s.rawFont,
+        0
+      ) + Math.max(0, sized.length - 1) * gapRaw;
     const targetMaxW = safeBox * 0.94;
     const fitH = totalRawW > targetMaxW ? targetMaxW / totalRawW : Math.min(1.18, (targetMaxW / Math.max(1, totalRawW)) * 0.88);
     const scaleFactor = totalRawW > targetMaxW ? fitH : Math.min(1.06, Math.max(0.84, fitH));
@@ -261,8 +322,14 @@ export function computeSquareWordLayout(
     const maxFont = Math.max(...finalItems.map((i) => i.fontSize));
     const gap = Math.max(10, maxFont * 0.22);
     const rowWidth =
-      finalItems.reduce((sum, s) => sum + s.width + (s.role === 'boxed' ? s.fontSize * 0.34 : 0), 0) +
-      Math.max(0, finalItems.length - 1) * gap;
+      finalItems.reduce(
+        (sum, s) =>
+          sum +
+          s.width +
+          (s.role === 'boxed' ? s.fontSize * 0.36 : 0) +
+          glyphExtra(s) * s.fontSize,
+        0
+      ) + Math.max(0, finalItems.length - 1) * gap;
     const rowHeight = maxFont * 1.06;
 
     return { rIdx, items: finalItems, rowWidth, rowHeight, gap, maxFont };
@@ -351,7 +418,13 @@ export function computeSquareWordLayout(
         syllableBoxes,
       });
 
-      curX += width + boxPad * 2 + r.gap * vScale;
+      curX +=
+        width +
+        boxPad * 2 +
+        (allowBoxed && item.role === 'hero' && matchWordGlyph(item.word.text)
+          ? fontSize * 0.92
+          : 0) +
+        r.gap * vScale;
     }
 
     curTop += rh + finalRowGap;
@@ -384,16 +457,16 @@ export function computeWordLensFocus(
     const dist = Math.abs(delta);
     return {
       state: 'past',
-      blurPx: Math.min(1.6, 0.35 + dist * 0.28),
-      opacity: Math.max(0.56, 0.88 - dist * 0.08),
-      zLift: Math.max(0.16, 0.42 - dist * 0.08),
+      blurPx: Math.min(1.5, 0.35 + dist * 0.28),
+      opacity: Math.max(0.6, 0.9 - dist * 0.07),
+      zLift: Math.max(0.18, 0.44 - dist * 0.08),
     };
   }
   const dist = delta;
   return {
     state: 'upcoming',
-    blurPx: Math.min(7.8, 2.9 + dist * 1.45),
-    opacity: Math.max(0.18, 0.48 - dist * 0.09),
+    blurPx: Math.min(7.5, 2.8 + dist * 1.4),
+    opacity: Math.max(0.2, 0.5 - dist * 0.08),
     zLift: 0,
   };
 }

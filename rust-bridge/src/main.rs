@@ -38,7 +38,7 @@ struct Cli {
     token: Option<String>,
 
     /// Polling interval in milliseconds when watching active media players
-    #[arg(long, default_value_t = 800)]
+    #[arg(long, default_value_t = 500)]
     interval: u64,
 
     /// Send a specific song title directly via HTTP and exit
@@ -167,6 +167,9 @@ fn run_websocket_session(
     println!("Connected (2-way WebSocket) -> {ws_url}");
     let mut last_key = String::new();
     let mut last_playing = false;
+    let mut last_pos_ms = 0u64;
+    let mut last_raw_pos_ms = 0u64;
+    let mut last_pos_at = Instant::now();
     let mut last_poll = Instant::now() - poll_every;
     let mut last_pos_push = Instant::now() - Duration::from_secs(10);
     let mut last_ping = Instant::now();
@@ -240,12 +243,31 @@ fn run_websocket_session(
                     );
                     last_key = key;
                     last_playing = current.is_playing;
+                    last_pos_ms = current.position_ms;
+                    last_raw_pos_ms = current.position_ms;
+                    last_pos_at = Instant::now();
                     last_pos_push = Instant::now();
-                } else if current.is_playing && last_pos_push.elapsed() >= Duration::from_secs(2) {
-                    socket
-                        .send(Message::Text(position_sync_json(&current)))
-                        .map_err(|e| format!("Position send failed: {e}"))?;
-                    last_pos_push = Instant::now();
+                } else {
+                    let raw_changed = current.position_ms.abs_diff(last_raw_pos_ms) > 400;
+                    let expected_pos = if current.is_playing {
+                        last_pos_ms.saturating_add(last_pos_at.elapsed().as_millis() as u64)
+                    } else {
+                        last_pos_ms
+                    };
+                    let drift = current.position_ms.abs_diff(expected_pos);
+                    let jumped = raw_changed
+                        && if current.is_playing { drift > 1500 } else { drift > 600 };
+                    let periodic =
+                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_secs(2);
+                    if jumped || periodic {
+                        socket
+                            .send(Message::Text(position_sync_json(&current)))
+                            .map_err(|e| format!("Position send failed: {e}"))?;
+                        last_pos_ms = current.position_ms;
+                        last_raw_pos_ms = current.position_ms;
+                        last_pos_at = Instant::now();
+                        last_pos_push = Instant::now();
+                    }
                 }
             } else {
                 force_full_sync = false;

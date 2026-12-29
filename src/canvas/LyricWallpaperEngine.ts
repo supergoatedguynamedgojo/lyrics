@@ -10,12 +10,12 @@ import { deriveThemeFromTitle, type CoverTheme } from '../utils/coverPalette';
 import { formatTimeMs } from '../utils/lyricsParser';
 import {
   computeConstellationPath,
-  computeCurvedLensLineLayout,
   computeSquareWordLayout,
   computeWordLensFocus,
+  matchWordGlyph,
   type LensFocusState,
-  type LensRibbonWordBox,
   type PosterWordBox,
+  type WordGlyphKind,
 } from '../utils/posterLayout';
 import type { AudioMetrics, BeatEngine } from '../audio/beatEngine';
 import type { Meteor, Particle, Ripple, StarNode } from './particleTypes';
@@ -58,6 +58,121 @@ function drawRoundedRect(
   ctx.arcTo(x, y + h, x, y, rad);
   ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
+}
+
+/**
+ * Minimalist solid vector glyph drawn right next to recognized hero words in Lens mode
+ * (matching the solid clock badge beside "time" in the 09/12 Lens reference).
+ */
+function drawWordGlyph(
+  ctx: CanvasRenderingContext2D,
+  kind: WordGlyphKind,
+  cx: number,
+  cy: number,
+  radius: number,
+  accentColor: string,
+  cutoutColor: string
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = accentColor;
+
+  if (kind === 'clock') {
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = cutoutColor;
+    ctx.lineWidth = Math.max(2.2, radius * 0.16);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -radius * 0.56);
+    ctx.lineTo(0, 0.04 * radius);
+    ctx.lineTo(radius * 0.42, 0.04 * radius);
+    ctx.stroke();
+  } else if (kind === 'heart') {
+    const r = radius * 0.95;
+    ctx.beginPath();
+    ctx.moveTo(0, r * 0.85);
+    ctx.bezierCurveTo(-r * 1.15, r * 0.15, -r * 1.1, -r * 0.85, 0, -r * 0.3);
+    ctx.bezierCurveTo(r * 1.1, -r * 0.85, r * 1.15, r * 0.15, 0, r * 0.85);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'flame') {
+    const r = radius;
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 1.05);
+    ctx.bezierCurveTo(r * 0.72, -r * 0.35, r * 0.95, r * 0.25, r * 0.5, r * 0.78);
+    ctx.bezierCurveTo(r * 0.25, r * 1.02, -r * 0.25, r * 1.02, -r * 0.5, r * 0.78);
+    ctx.bezierCurveTo(-r * 0.95, r * 0.25, -r * 0.72, -r * 0.35, 0, -r * 1.05);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = cutoutColor;
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.12);
+    ctx.bezierCurveTo(r * 0.3, r * 0.18, r * 0.32, r * 0.55, 0, r * 0.72);
+    ctx.bezierCurveTo(-r * 0.32, r * 0.55, -r * 0.3, r * 0.18, 0, -r * 0.12);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'star') {
+    const r = radius * 1.08;
+    const inner = r * 0.32;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4 - Math.PI / 2;
+      const rad = i % 2 === 0 ? r : inner;
+      const px = Math.cos(a) * rad;
+      const py = Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'note') {
+    const r = radius;
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.22, r * 0.45, r * 0.42, r * 0.3, -0.32, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(r * 0.08, -r * 0.82, r * 0.22, r * 1.25);
+    ctx.beginPath();
+    ctx.moveTo(r * 0.14, -r * 0.82);
+    ctx.quadraticCurveTo(r * 0.88, -r * 0.62, r * 0.76, -r * 0.05);
+    ctx.quadraticCurveTo(r * 0.54, -r * 0.35, r * 0.14, -r * 0.42);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'drop') {
+    const r = radius;
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 1.02);
+    ctx.bezierCurveTo(r * 0.85, -r * 0.1, r * 0.9, r * 0.92, 0, r * 0.92);
+    ctx.bezierCurveTo(-r * 0.9, r * 0.92, -r * 0.85, -r * 0.1, 0, -r * 1.02);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'moon') {
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.95, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = cutoutColor;
+    ctx.beginPath();
+    ctx.arc(radius * 0.38, -radius * 0.2, radius * 0.78, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'sun') {
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.52, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = Math.max(2, radius * 0.16);
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * radius * 0.74, Math.sin(a) * radius * 0.74);
+      ctx.lineTo(Math.cos(a) * radius * 1.04, Math.sin(a) * radius * 1.04);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
 }
 
 function drawStarFlare(
@@ -142,8 +257,6 @@ export class LyricWallpaperEngine {
   private focusInitialized = false;
   private lastFocusWordKey = '';
   private focusLock = 1;
-  private lensFocusFloat = 0;
-  private lensFocusLineIdx = -99;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -262,22 +375,15 @@ export class LyricWallpaperEngine {
     const isWordActive = wordProgress > 0 && wordProgress < 1;
     const isWordSung = wordProgress >= 1;
 
-    // Subtle rotation + live micro-tilt wobble & Z-depth breath (respecting reduced motion)
-    const ribbonBox = isLensMode ? (box as Partial<LensRibbonWordBox>) : null;
+    // Subtle rotation + live micro-tilt wobble & Z-depth focus lift (respecting reduced motion)
     const wobble = this.reducedMotion ? 0 : Math.sin(nowSec * 1.15 + box.wordIndex * 1.65) * 0.006;
     const floatY = this.reducedMotion ? 0 : Math.cos(nowSec * 1.35 + box.wordIndex * 2.05) * 1.6 * box.depth;
-    const lensPersp = ribbonBox?.perspectiveScale ?? 1.0;
-    const lensSkewY = ribbonBox?.skewY ?? 0;
-    const lensLiftScale = isLensMode && focusState ? 0.96 + focusState.zLift * 0.08 : 1.0;
+    const lensLiftScale = isLensMode && focusState ? 0.96 + focusState.zLift * 0.09 : 1.0;
     const pop = isWordActive ? 1 + Math.sin(wordProgress * Math.PI) * 0.045 : 1;
-    const totalScale = pop * lensLiftScale * lensPersp;
+    const totalScale = pop * lensLiftScale;
 
     ctx.save();
     ctx.translate(box.centerX, box.centerY + floatY);
-    if (isLensMode && lensSkewY !== 0) {
-      // 3D yaw-right curved-lens shear (tilts the baseline plane toward the right vanishing point)
-      ctx.transform(1, lensSkewY, 0.06, 1, 0, 0);
-    }
     ctx.rotate(box.rotationRad + wobble);
     ctx.scale(box.scaleX * totalScale, totalScale);
     ctx.translate(-box.centerX, -box.centerY);
@@ -287,10 +393,10 @@ export class LyricWallpaperEngine {
 
     // Subtle chromatic aberration fringe ONLY on strongly blurred upcoming words in Lens mode
     if (isLensMode && !isIntro && focusState?.state === 'upcoming' && focusState.blurPx >= 2.0) {
-      const caOffset = Math.min(2.6, focusState.blurPx * 0.34);
+      const caOffset = Math.min(2.2, focusState.blurPx * 0.28);
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
-      ctx.globalAlpha = 0.24;
+      ctx.globalAlpha = 0.22;
       ctx.fillStyle = '#38bdf8';
       ctx.fillText(box.text, box.x - caOffset, box.y);
       ctx.fillStyle = this.coverTheme.softHex;
@@ -298,31 +404,80 @@ export class LyricWallpaperEngine {
       ctx.restore();
     }
 
-    // Layered oblique 3D extrusion for sculptural floating typography
-    const depthScale = Math.max(0.55, Math.min(1.6, box.fontSize / 64)) * box.depth;
-    const layers = Math.max(3, Math.min(7, Math.round(3 + box.depth * 4)));
-    const stepX = 0.85 * depthScale;
-    const stepY = 1.05 * depthScale;
     const [cr, cg, cb] = this.coverTheme.rgb;
+    // Vivid electric accent tuned for Lens (looks like glowing sky-blue on dark midnight themes & adapts to cover art)
+    const lr = Math.round(cr * 0.68 + 132 * 0.32);
+    const lg = Math.round(cg * 0.68 + 186 * 0.32);
+    const lb = Math.round(cb * 0.68 + 255 * 0.32);
+    const lensAccentHex = `rgb(${lr}, ${lg}, ${lb})`;
+
+    // Signature Lens solid tilted accent badge word (exact "Stay" sticker block from 09/12 Lens reference)
+    if (isLensMode && box.role === 'boxed') {
+      const padX = box.fontSize * 0.16;
+      const padTop = box.fontSize * 0.08;
+      const padBot = box.fontSize * 0.14;
+      const bx = box.x - padX;
+      const by = box.y - box.fontSize * 0.84 - padTop;
+      const bw = box.width + padX * 2;
+      const bh = box.fontSize * 0.94 + padTop + padBot;
+
+      ctx.save();
+      if (!isIntro && focusState?.state === 'active') {
+        ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.55)`;
+        ctx.shadowBlur = 22;
+      }
+      ctx.fillStyle =
+        !isIntro && (isWordActive || isWordSung)
+          ? lensAccentHex
+          : `rgba(${lr}, ${lg}, ${lb}, ${isIntro ? 0.92 : 0.72})`;
+      drawRoundedRect(ctx, bx, by, bw, bh, Math.max(4, box.fontSize * 0.08));
+      ctx.fill();
+      ctx.restore();
+
+      // Crisp dark-obsidian cutout text inside the solid accent badge
+      ctx.fillStyle = '#050814';
+      ctx.fillText(box.text, box.x, box.y);
+
+      // Subtle active white syllable shine sweep over the badge text
+      if (!isIntro && isWordActive) {
+        frontierX = box.x + box.width * wordProgress;
+        frontierY = box.y;
+        active = true;
+      }
+
+      this.clearLetterSpacing(ctx);
+      ctx.restore();
+      return { frontierX, frontierY, active };
+    }
+
+    // Layered oblique 3D extrusion for sculptural floating typography (lighter/cleaner on Lens solid accent type)
+    const depthScale = Math.max(0.55, Math.min(1.6, box.fontSize / 64)) * box.depth;
+    const layers = isLensMode
+      ? 2
+      : Math.max(3, Math.min(7, Math.round(3 + box.depth * 4)));
+    const stepX = isLensMode ? 0.75 * depthScale : 0.85 * depthScale;
+    const stepY = isLensMode ? 0.9 * depthScale : 1.05 * depthScale;
 
     // Soft floating drop shadow beneath the extrusion block (skipped on heavily blurred bokeh words for clean optics & 60fps)
     const isHeavilyBlurred = isLensMode && !isIntro && focusState !== null && focusState.blurPx >= 2.0;
     if (!isHeavilyBlurred) {
       ctx.save();
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
-      ctx.shadowBlur = Math.max(6, 14 * depthScale);
-      ctx.shadowOffsetX = stepX * (layers + 1.2);
-      ctx.shadowOffsetY = stepY * (layers + 2.0);
-      ctx.fillStyle = 'rgba(2, 5, 14, 0.65)';
+      ctx.shadowColor = isLensMode && (isWordActive || isIntro)
+        ? `rgba(${lr}, ${lg}, ${lb}, 0.34)`
+        : 'rgba(0, 0, 0, 0.72)';
+      ctx.shadowBlur = Math.max(6, (isLensMode ? 18 : 14) * depthScale);
+      ctx.shadowOffsetX = isLensMode ? 0 : stepX * (layers + 1.2);
+      ctx.shadowOffsetY = isLensMode ? 4 : stepY * (layers + 2.0);
+      ctx.fillStyle = isLensMode ? `rgba(${lr}, ${lg}, ${lb}, 0.25)` : 'rgba(2, 5, 14, 0.65)';
       ctx.fillText(box.text, box.x, box.y);
       ctx.restore();
     }
 
     // Extrusion slices (back → front) shaded from deep obsidian toward subtle cover-tinted midnight
-    const extrudeAlpha = isIntro ? 0.55 : isWordSung || isWordActive ? 0.9 : 0.42;
+    const extrudeAlpha = isIntro ? 0.52 : isWordSung || isWordActive ? 0.85 : 0.38;
     ctx.save();
     for (let li = layers; li >= 1; li--) {
-      const t = 1 - li / layers; // 0 = deepest back, 1 = nearest front face
+      const t = 1 - li / layers;
       const rCol = Math.round(6 + cr * (0.08 + t * 0.14));
       const gCol = Math.round(10 + cg * (0.08 + t * 0.14));
       const bCol = Math.round(22 + cb * (0.1 + t * 0.16));
@@ -331,10 +486,14 @@ export class LyricWallpaperEngine {
     }
     ctx.restore();
 
-    // Pass A: Base unsung crisp cool white face
-    ctx.fillStyle = isIntro
-      ? 'rgba(248, 250, 252, 0.82)'
-      : 'rgba(248, 250, 252, 0.28)';
+    // Pass A: Base unsung face (Lens uses soft glowing accent hue like the 09/12 reference!)
+    ctx.fillStyle = isLensMode
+      ? isIntro
+        ? lensAccentHex
+        : `rgba(${lr}, ${lg}, ${lb}, 0.62)`
+      : isIntro
+        ? 'rgba(248, 250, 252, 0.82)'
+        : 'rgba(248, 250, 252, 0.28)';
     ctx.fillText(box.text, box.x, box.y);
 
     // Pass B: Syllable-by-syllable luminous wipe fill
@@ -377,9 +536,14 @@ export class LyricWallpaperEngine {
         }
         ctx.clip();
 
-        // Hero/accent words gleam with a refined cover-theme tint; connectors stay crisp pure white
         let grad: CanvasGradient;
-        if (mode === 'inferno' && (box.role === 'hero' || box.role === 'accent')) {
+        if (isLensMode) {
+          // Luminous electric accent fill matching the 09/12 Lens card, brightening slightly at active peak
+          grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.9, box.x, box.y + box.fontSize * 0.12);
+          grad.addColorStop(0, isWordActive ? '#EBF4FF' : lensAccentHex);
+          grad.addColorStop(0.45, lensAccentHex);
+          grad.addColorStop(1, `rgb(${Math.max(40, lr - 18)}, ${Math.max(70, lg - 14)}, ${lb})`);
+        } else if (mode === 'inferno' && (box.role === 'hero' || box.role === 'accent')) {
           grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.9, box.x, box.y + box.fontSize * 0.1);
           grad.addColorStop(0, '#FFFFFF');
           grad.addColorStop(0.55, '#FFF7ED');
@@ -399,7 +563,7 @@ export class LyricWallpaperEngine {
         ctx.fillText(box.text, box.x, box.y);
 
         // Specular bevel catchlight on front edge of 3D hero/accent glyphs
-        if (box.role === 'hero' || box.role === 'accent') {
+        if (!isLensMode && (box.role === 'hero' || box.role === 'accent')) {
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
           ctx.lineWidth = 0.85;
           ctx.strokeText(box.text, box.x, box.y);
@@ -412,10 +576,29 @@ export class LyricWallpaperEngine {
           active = true;
         }
       }
-    } else if (box.role === 'hero' || box.role === 'accent') {
+    } else if (!isLensMode && (box.role === 'hero' || box.role === 'accent')) {
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
       ctx.lineWidth = 0.75;
       ctx.strokeText(box.text, box.x, box.y);
+    }
+
+    // Matching solid vector icon glyph beside hero word in Lens mode (like the clock next to "time"!)
+    if (isLensMode && box.role === 'hero') {
+      const glyph = matchWordGlyph(box.text);
+      if (glyph) {
+        const gRadius = box.fontSize * 0.36;
+        const gCx = box.x + box.width + box.fontSize * 0.52;
+        const gCy = box.y - box.fontSize * 0.32;
+        drawWordGlyph(
+          ctx,
+          glyph,
+          gCx,
+          gCy,
+          gRadius,
+          isWordActive || isIntro ? lensAccentHex : `rgba(${lr}, ${lg}, ${lb}, ${isWordSung ? 0.9 : 0.65})`,
+          '#040712'
+        );
+      }
     }
 
     this.clearLetterSpacing(ctx);
@@ -463,9 +646,9 @@ export class LyricWallpaperEngine {
       this.focusH += (th - this.focusH) * k;
     }
 
-    // 1. Subtle 50mm curved prime aperture edge vignette centered near active focus plane
+    // 1. Subtle prime aperture edge vignette centered near active focus plane
     const outerR = Math.hypot(w, h) * 0.65;
-    const innerR = Math.min(w, h) * 0.22;
+    const innerR = Math.min(w, h) * 0.24;
     const vig = ctx.createRadialGradient(
       this.focusX,
       this.focusY,
@@ -475,63 +658,24 @@ export class LyricWallpaperEngine {
       outerR
     );
     vig.addColorStop(0, 'rgba(2, 4, 12, 0)');
-    vig.addColorStop(0.52, 'rgba(2, 4, 12, 0.16)');
-    vig.addColorStop(1, 'rgba(1, 3, 9, 0.68)');
+    vig.addColorStop(0.55, 'rgba(2, 4, 12, 0.14)');
+    vig.addColorStop(1, 'rgba(1, 3, 9, 0.62)');
     ctx.save();
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Curved glass rim sheen arcs (left & right vertical margins — evokes viewing through a curved lens)
-    ctx.save();
-    const edgePad = Math.max(18, w * 0.032);
-    const arcBow = Math.max(36, w * 0.055);
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 1.4;
-
-    const leftRim = ctx.createLinearGradient(0, h * 0.08, 0, h * 0.92);
-    leftRim.addColorStop(0, 'rgba(255,255,255,0)');
-    leftRim.addColorStop(0.32, 'rgba(148, 210, 255, 0.14)');
-    leftRim.addColorStop(0.55, this.coverTheme.glowRgba(0.16));
-    leftRim.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.strokeStyle = leftRim;
-    ctx.beginPath();
-    ctx.moveTo(edgePad + arcBow, h * 0.08);
-    ctx.quadraticCurveTo(edgePad - arcBow * 0.35, h * 0.5, edgePad + arcBow, h * 0.92);
-    ctx.stroke();
-
-    const rightRim = ctx.createLinearGradient(0, h * 0.08, 0, h * 0.92);
-    rightRim.addColorStop(0, 'rgba(255,255,255,0)');
-    rightRim.addColorStop(0.35, this.coverTheme.glowRgba(0.14));
-    rightRim.addColorStop(0.62, 'rgba(148, 210, 255, 0.11)');
-    rightRim.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.strokeStyle = rightRim;
-    ctx.beginPath();
-    ctx.moveTo(w - edgePad - arcBow, h * 0.08);
-    ctx.quadraticCurveTo(w - edgePad + arcBow * 0.35, h * 0.5, w - edgePad - arcBow, h * 0.92);
-    ctx.stroke();
-
-    // Ultra-soft chromatic cyan outer-rim lens flare along curved right edge
-    ctx.globalCompositeOperation = 'screen';
-    const edgeGlowR = Math.max(120, h * 0.34);
-    const edgeGlow = ctx.createRadialGradient(w - 6, h * 0.48, 0, w - 6, h * 0.48, edgeGlowR);
-    edgeGlow.addColorStop(0, 'rgba(56, 189, 248, 0.055)');
-    edgeGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = edgeGlow;
-    ctx.fillRect(w - edgeGlowR, 0, edgeGlowR, h);
-    ctx.restore();
-
-    // 3. Subtle top/bottom anamorphic depth-of-field edge softening veil
-    const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.16);
-    topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.46)');
+    // 2. Subtle top/bottom depth-of-field edge softening veil
+    const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.14);
+    topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.36)');
     topVeil.addColorStop(1, 'rgba(2, 4, 10, 0)');
     ctx.fillStyle = topVeil;
-    ctx.fillRect(0, 0, w, h * 0.16);
+    ctx.fillRect(0, 0, w, h * 0.14);
 
-    const botVeil = ctx.createLinearGradient(0, h * 0.84, 0, h);
+    const botVeil = ctx.createLinearGradient(0, h * 0.86, 0, h);
     botVeil.addColorStop(0, 'rgba(2, 4, 10, 0)');
-    botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.52)');
+    botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.42)');
     ctx.fillStyle = botVeil;
-    ctx.fillRect(0, h * 0.84, w, h);
+    ctx.fillRect(0, h * 0.86, w, h);
 
     // 4. Whisper-soft coated glass halation bloom at focal point
     ctx.globalCompositeOperation = 'lighter';
@@ -586,149 +730,8 @@ export class LyricWallpaperEngine {
   }
 
   /**
-   * Layout 4 (Lens): Single horizontal line tilted in 3D right, viewed through a curved optical lens.
-   * Words already played stay clearer on the left; upcoming words recede right & blur softly.
-   */
-  private renderCurvedLensLine(
-    ctx: CanvasRenderingContext2D,
-    track: SongTrack,
-    line: LyricLine,
-    activeIndex: number,
-    adjustedMs: number,
-    nowSec: number,
-    dt: number,
-    audio: AudioMetrics,
-    settings: VisualSettings,
-    family: string,
-    w: number,
-    h: number
-  ): {
-    hasFrontier: boolean;
-    fx: number;
-    fy: number;
-    lh: number;
-    activeWordBox: PosterWordBox | null;
-    isIntro: boolean;
-  } {
-    const isIntro = activeIndex === -1;
-
-    let activeWordIdx = 0;
-    if (!isIntro) {
-      const hit = line.words.findIndex((wd) => adjustedMs >= wd.startMs && adjustedMs <= wd.endMs);
-      if (hit >= 0) {
-        activeWordIdx = hit;
-      } else {
-        const past = line.words.filter((wd) => adjustedMs > wd.endMs).length;
-        activeWordIdx = Math.max(0, Math.min(line.words.length - 1, past - 1));
-      }
-    }
-
-    // Smooth motorized glide along the single horizontal line
-    if (activeIndex !== this.lensFocusLineIdx) {
-      this.lensFocusLineIdx = activeIndex;
-      this.lensFocusFloat = activeWordIdx;
-    } else {
-      const k = 1 - Math.exp(-dt * (this.reducedMotion ? 24 : 7.5));
-      this.lensFocusFloat += (activeWordIdx - this.lensFocusFloat) * k;
-    }
-
-    const layout = computeCurvedLensLineLayout(
-      line,
-      w,
-      h,
-      this.lensFocusFloat,
-      settings.manualWordScale,
-      (text, fontSize, weight, italic, letterSpacing) => {
-        this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
-        const m = ctx.measureText(text).width;
-        this.clearLetterSpacing(ctx);
-        return m;
-      }
-    );
-
-    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * (line.isPeak ? 0.022 : 0.01));
-    ctx.save();
-    ctx.translate(layout.focusAnchorX, layout.focusAnchorY);
-    ctx.scale(beatScale, beatScale);
-    ctx.translate(-layout.focusAnchorX, -layout.focusAnchorY);
-
-    // Subtle eyebrow whisper above the curved lens focal point
-    const eyebrowText = isIntro
-      ? `${track.title} · ${track.artist}`
-      : line.isPeak && line.sectionLabel
-        ? line.sectionLabel
-        : '';
-    if (eyebrowText) {
-      ctx.save();
-      ctx.font = '600 12px "Plus Jakarta Sans", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = this.coverTheme.softHex;
-      ctx.globalAlpha = 0.8;
-      ctx.fillText(eyebrowText, layout.focusAnchorX, layout.focusAnchorY - Math.max(76, h * 0.14));
-      ctx.restore();
-    }
-
-    let hasFrontier = false;
-    let fx = layout.focusAnchorX;
-    let fy = layout.focusAnchorY;
-    let lh = 72;
-    let activeWordBox: PosterWordBox | null = null;
-
-    // Draw back-to-front (far right upcoming first, active focus last so it sits crisp on top!)
-    const sorted = [...layout.words].sort((a, b) => {
-      const aDist = Math.abs(a.wordIndex - activeWordIdx);
-      const bDist = Math.abs(b.wordIndex - activeWordIdx);
-      return bDist - aDist;
-    });
-
-    for (const box of sorted) {
-      // Skip words completely off the curved glass edges
-      if (box.centerX < -box.width - 120 || box.centerX > w + box.width + 160) continue;
-
-      const focus = computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro);
-      if (box.wordIndex === activeWordIdx) {
-        activeWordBox = box;
-      }
-
-      ctx.save();
-      if (!isIntro && focus.state !== 'active') {
-        if (this.supportsFilter && focus.blurPx > 0.1) {
-          ctx.filter = `blur(${focus.blurPx.toFixed(2)}px)`;
-        }
-        ctx.globalAlpha = focus.opacity;
-      }
-
-      const res = this.drawWipedWordContent(
-        ctx,
-        settings.mode,
-        box,
-        family,
-        adjustedMs,
-        nowSec,
-        audio.beat,
-        settings.wipeIntensity,
-        isIntro,
-        true,
-        focus
-      );
-      if (res.active) {
-        hasFrontier = true;
-        fx = res.frontierX;
-        fy = res.frontierY;
-        lh = box.fontSize * box.perspectiveScale;
-      }
-      if (this.supportsFilter) {
-        ctx.filter = 'none';
-      }
-      ctx.restore();
-    }
-
-    ctx.restore();
-    return { hasFrontier, fx, fy, lh, activeWordBox, isIntro };
-  }
-
-  /**
-   * Layout 1 (Poster): Multi-line square poster with subtle rotation & 3D extrusion
+   * Layout 1 (Poster) & Layout 4 (Lens): Multi-line square poster with varied word sizes,
+   * subtle rotation & 3D extrusion. Lens adds optical blur + active word rack-focus.
    */
   private renderSquarePoster(
     ctx: CanvasRenderingContext2D,
@@ -756,13 +759,13 @@ export class LyricWallpaperEngine {
     const centerY = h * 0.47;
     const boxSize = Math.max(260, Math.min(w * 0.64, h * 0.56, 560));
 
-    // Always pass allowBoxed = false so Lens and Poster render pure 3D floating typography with zero boxes
+    // Enable signature tilted accent badge + hero vector glyph ONLY in Lens mode (exact 09/12 reference)
     const layout = computeSquareWordLayout(
       line,
       centerX,
       centerY,
       boxSize,
-      false,
+      isLensMode,
       settings.manualWordScale,
       (text, fontSize, weight, italic, letterSpacing) => {
         this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
@@ -776,22 +779,38 @@ export class LyricWallpaperEngine {
     ctx.save();
     ctx.translate(centerX, centerY);
     ctx.scale(beatScale, beatScale);
+    if (isLensMode) {
+      // Subtle cohesive 3D glass plane tilt matching the 09/12 Lens card aesthetic
+      const breathe = this.reducedMotion ? 0 : Math.sin(nowSec * 0.65) * 0.008;
+      ctx.transform(1, 0.026 + breathe, -0.028, 1, 0, 0);
+    }
     ctx.translate(-centerX, -centerY);
 
-    // Subtle square poster guide corners on Poster mode only (keeps Lens viewfinder clean)
+    // Subtle square poster guide corners on Poster mode only (keeps Lens ultra-clean like 09/12 reference)
     if (!isLensMode && settings.showNeighbors && (line.isPeak || isIntro)) {
       const b = layout.bounds;
       const tick = 14;
       ctx.save();
       ctx.strokeStyle = this.coverTheme.glowRgba(0.28);
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1.1;
+      ctx.lineCap = 'round';
       ctx.beginPath();
+      // Top-left
       ctx.moveTo(b.x, b.y + tick);
       ctx.lineTo(b.x, b.y);
       ctx.lineTo(b.x + tick, b.y);
+      // Top-right
+      ctx.moveTo(b.x + b.size - tick, b.y);
+      ctx.lineTo(b.x + b.size, b.y);
+      ctx.lineTo(b.x + b.size, b.y + tick);
+      // Bottom-right
       ctx.moveTo(b.x + b.size - tick, b.y + b.size);
       ctx.lineTo(b.x + b.size, b.y + b.size);
       ctx.lineTo(b.x + b.size, b.y + b.size - tick);
+      // Bottom-left
+      ctx.moveTo(b.x, b.y + b.size - tick);
+      ctx.lineTo(b.x, b.y + b.size);
+      ctx.lineTo(b.x + tick, b.y + b.size);
       ctx.stroke();
       ctx.restore();
     }
@@ -830,7 +849,15 @@ export class LyricWallpaperEngine {
     let lh = 64;
     let activeWordBox: PosterWordBox | null = null;
 
-    for (const box of layout.words) {
+    // In Lens mode, render back-to-front so blurred words stay behind the razor-sharp focused word
+    const orderedWords = isLensMode
+      ? [...layout.words].sort(
+          (a, b) =>
+            Math.abs(b.wordIndex - activeWordIdx) - Math.abs(a.wordIndex - activeWordIdx)
+        )
+      : layout.words;
+
+    for (const box of orderedWords) {
       const focus = isLensMode ? computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro) : null;
       if (box.wordIndex === activeWordIdx) {
         activeWordBox = box;
@@ -1274,19 +1301,19 @@ export class LyricWallpaperEngine {
             settings.manualWordScale
           );
         } else if (settings.layout === 'lens') {
-          const res = this.renderCurvedLensLine(
+          const res = this.renderSquarePoster(
             ctx,
             track,
             activeLine,
             activeIndex,
             adjustedMs,
             nowSec,
-            dt,
             audio,
             settings,
             family,
             w,
-            h
+            h,
+            true
           );
           frontier = { hasFrontier: res.hasFrontier, fx: res.fx, fy: res.fy, lh: res.lh };
           this.renderLensOptics(ctx, w, h, dt, res.activeWordBox, res.isIntro);
@@ -1309,7 +1336,7 @@ export class LyricWallpaperEngine {
         }
       }
     } else if (settings.layout === 'lens') {
-      // Keep the subtle curved glass vignette active during Live Bridge standby
+      // Keep the subtle square optical vignette active during Live Bridge standby
       this.renderLensOptics(ctx, w, h, dt, null, true);
     }
 

@@ -25,7 +25,7 @@ const LAYOUT_OPTIONS: { id: LyricLayout; label: string; desc: string; icon: Reac
   { id: 'square', label: 'Poster', desc: 'Multi-line word square', icon: <Square size={12} /> },
   { id: 'aura', label: 'Aura', desc: 'Cover & scrolling lyrics', icon: <Columns2 size={12} /> },
   { id: 'stars', label: 'Stars', desc: 'Words as constellations', icon: <Sparkles size={12} /> },
-  { id: 'lens', label: 'Lens', desc: 'Curved 3D single-line lens', icon: <Focus size={12} /> },
+  { id: 'lens', label: 'Lens', desc: 'Focused 3D word stack', icon: <Focus size={12} /> },
 ];
 
 export function PlaybackDock({

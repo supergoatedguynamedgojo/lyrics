@@ -106,8 +106,17 @@ $props = Await ($sess.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.Glob
 $info = $sess.GetPlaybackInfo()
 $tl = $sess.GetTimelineProperties()
 $status = if ($info.PlaybackStatus -eq 'Playing') { 'playing' } else { 'paused' }
-$posMs = [int64]$tl.Position.TotalMilliseconds
-$durMs = [int64]$tl.EndTime.TotalMilliseconds
+$pos = $tl.Position - $tl.StartTime
+if ($info.PlaybackStatus -eq 'Playing' -and $tl.LastUpdatedTime.Year -gt 2000) {
+  $elapsed = [DateTimeOffset]::UtcNow - $tl.LastUpdatedTime.ToUniversalTime()
+  if ($elapsed.TotalMilliseconds -gt 0 -and $elapsed.TotalMilliseconds -lt 600000) {
+    $pos = $pos + $elapsed
+  }
+}
+$dur = $tl.EndTime - $tl.StartTime
+$posMs = [int64][Math]::Max(0, $pos.TotalMilliseconds)
+$durMs = [int64][Math]::Max(0, $dur.TotalMilliseconds)
+if ($durMs -gt 0 -and $posMs -gt $durMs) { $posMs = $durMs }
 Write-Output ("Windows SMTC|||" + $props.Title + "|||" + $props.Artist + "|||" + $props.AlbumTitle + "|||" + $posMs + "|||" + $durMs + "|||" + $status)
 "#;
 
@@ -154,15 +163,15 @@ fn parse_pipe_record(line: &str) -> Option<NowPlaying> {
 pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
     use std::process::Command;
 
-    let action_ps = match action {
-        "play" => "[void](AwaitBool ($sess.TryPlayAsync()))",
-        "pause" => "[void](AwaitBool ($sess.TryPauseAsync()))",
-        "toggle" => "[void](AwaitBool ($sess.TryTogglePlayPauseAsync()))",
-        "next" => "[void](AwaitBool ($sess.TrySkipNextAsync()))",
-        "previous" => "[void](AwaitBool ($sess.TrySkipPreviousAsync()))",
+    let (action_ps, fallback_vk) = match action {
+        "play" => ("[void](AwaitBool ($sess.TryPlayAsync()))", Some(0xB3u8)),
+        "pause" => ("[void](AwaitBool ($sess.TryPauseAsync()))", Some(0xB3u8)),
+        "toggle" => ("[void](AwaitBool ($sess.TryTogglePlayPauseAsync()))", Some(0xB3u8)),
+        "next" => ("[void](AwaitBool ($sess.TrySkipNextAsync()))", Some(0xB0u8)),
+        "previous" => ("[void](AwaitBool ($sess.TrySkipPreviousAsync()))", Some(0xB1u8)),
         "seek" => {
             let ms = position_ms.unwrap_or(0);
-            let ticks = ms.saturating_mul(10_000);
+            let ticks: i64 = (ms.min(3_600_000) as i64).saturating_mul(10_000);
             let script = format!(
                 r#"
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -173,7 +182,10 @@ Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Co
 $mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
 $sess = $mgr.GetCurrentSession()
 if ($null -eq $sess) {{ exit 1 }}
-[void](AwaitBool ($sess.TryChangePlaybackPositionAsync({ticks})))
+$tl = $sess.GetTimelineProperties()
+$target = [int64]({ticks} + $tl.StartTime.Ticks)
+$ok = AwaitBool ($sess.TryChangePlaybackPositionAsync($target))
+if (-not $ok) {{ exit 2 }}
 "#
             );
             return Command::new("powershell")
@@ -194,16 +206,42 @@ Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Co
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
 $mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
 $sess = $mgr.GetCurrentSession()
-if ($null -eq $sess) {{ exit 1 }}
-{action_ps}
+if ($null -ne $sess) {{
+  {action_ps}
+  exit 0
+}}
+exit 1
 "#
     );
 
-    Command::new("powershell")
+    let smtc_ok = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+
+    if smtc_ok {
+        return true;
+    }
+
+    // Fallback to Windows hardware media keys so Chrome/Spotify/VLC always respond
+    if let Some(vk) = fallback_vk {
+        let vk_script = format!(
+            r#"
+$sig = '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);'
+$k = Add-Type -MemberDefinition $sig -Name 'MediaKey' -Namespace 'Win32' -PassThru
+$k::keybd_event({vk}, 0, 0, [UIntPtr]::Zero)
+$k::keybd_event({vk}, 0, 2, [UIntPtr]::Zero)
+"#
+        );
+        return Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &vk_script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -219,7 +257,11 @@ pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
         "seek" => {
             let secs = position_ms.unwrap_or(0) as f64 / 1000.0;
             let script = format!(
-                r#"if application "Spotify" is running then tell application "Spotify" to set player position to {secs:.2}"#
+                r#"if application "Spotify" is running then
+  tell application "Spotify" to set player position to {secs:.2}
+else if application "Music" is running then
+  tell application "Music" to set player position to {secs:.2}
+end if"#
             );
             return Command::new("osascript")
                 .arg("-e")

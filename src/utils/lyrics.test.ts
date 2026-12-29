@@ -21,6 +21,7 @@ import {
   computeCurvedLensLineLayout,
   computeSquareWordLayout,
   computeWordLensFocus,
+  matchWordGlyph,
   partitionWordsIntoRows,
 } from './posterLayout';
 import { buildTrackFromRawLyrics, resolveTrackFromResponse } from './rawLyricsToTrack';
@@ -184,8 +185,10 @@ test('computeSquareWordLayout keeps words in reading order inside one square wit
   );
 
   assert.equal(layout.words.length, line.words.length);
-  const sizes = layout.words.map((w) => w.fontSize);
-  assert.ok(Math.max(...sizes) > Math.min(...sizes) * 1.25, 'Expected clear height variation between hero & small words');
+  const heroWord = layout.words.find((w) => w.role === 'hero');
+  const smallWord = layout.words.find((w) => w.role === 'small');
+  assert.ok(heroWord && smallWord, 'Expected both hero and small words in square poster layout');
+  assert.ok(heroWord.fontSize > smallWord.fontSize * 1.4, `Expected hero (${heroWord.fontSize}) to dominate small (${smallWord.fontSize})`);
   assert.ok(layout.words.some((w) => Math.abs(w.rotationRad) > 0.005), 'Expected subtle rotation on some words');
   for (const w of layout.words) {
     assert.ok(w.x >= layout.bounds.x - 16 && w.x + w.width <= layout.bounds.x + layout.bounds.size + 16);
@@ -281,4 +284,23 @@ test('buildTrackFromRawLyrics converts raw Rust NetEase YRC payload into syllabl
   });
   assert.ok(viaResolver);
   assert.equal(viaResolver.syncTier, 'syllable');
+});
+
+test('matchWordGlyph maps iconic lyric words and Lens mode assigns boxed anchor role', () => {
+  assert.equal(matchWordGlyph('time'), 'clock');
+  assert.equal(matchWordGlyph('love!'), 'heart');
+  assert.equal(matchWordGlyph('burn'), 'flame');
+  assert.equal(matchWordGlyph('stars'), 'star');
+  assert.equal(matchWordGlyph('song'), 'note');
+  assert.equal(matchWordGlyph('rain'), 'drop');
+  assert.equal(matchWordGlyph('moon'), 'moon');
+  assert.equal(matchWordGlyph('glow'), 'sun');
+  assert.equal(matchWordGlyph('chair'), null);
+
+  const parsed = parseLrcLyrics('[00:01.00]on time Stay', 8_000);
+  assert.ok(parsed);
+  const lensRoles = assignWordRoles(parsed.lines[0].words, true);
+  assert.equal(lensRoles[0], 'small');
+  assert.equal(lensRoles[1], 'hero');
+  assert.equal(lensRoles[2], 'boxed');
 });

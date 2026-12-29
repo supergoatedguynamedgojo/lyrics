@@ -98,6 +98,8 @@ export default function App() {
 
   const appRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef<number>(getRouteFromPath() === 'live' ? 0 : 1500);
+  const lastServerPosRef = useRef<number>(-1);
+  const lastServerTrackKeyRef = useRef<string>('');
   const liveCommandRef = useRef<((action: LiveBridgeCommandAction, positionMs?: number) => void) | null>(null);
   const beatEngineRef = useRef<BeatEngine | null>(null);
   if (!beatEngineRef.current) {
@@ -505,13 +507,17 @@ export default function App() {
     if (!incoming) {
       setLiveTrack(null);
       setIsPlaying(false);
+      lastServerTrackKeyRef.current = '';
+      lastServerPosRef.current = -1;
       timeRef.current = payload.positionMs ?? 0;
       setCurrentMs(payload.positionMs ?? 0);
       return;
     }
 
-    const pos = payload.positionMs ?? 0;
+    const pos = Math.max(0, payload.positionMs ?? 0);
     const playNow = Boolean(payload.isPlaying);
+    const trackKey = `${incoming.title.toLowerCase()}|${incoming.artist.toLowerCase()}`;
+
     setLiveTrack((prev) => {
       if (
         prev &&
@@ -519,13 +525,21 @@ export default function App() {
         prev.artist === incoming.artist &&
         prev.source === incoming.source
       ) {
-        if (Math.abs(timeRef.current - pos) > 2500) {
-          timeRef.current = pos;
-          setCurrentMs(pos);
+        const prevServerPos = lastServerPosRef.current;
+        const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 400;
+        if (serverMoved) {
+          lastServerPosRef.current = pos;
+          if (Math.abs(timeRef.current - pos) > 900) {
+            timeRef.current = pos;
+            setCurrentMs(pos);
+          }
         }
         setIsPlaying(playNow);
         return prev;
       }
+
+      lastServerTrackKeyRef.current = trackKey;
+      lastServerPosRef.current = pos;
       timeRef.current = pos;
       setCurrentMs(pos);
       setIsPlaying(playNow);
@@ -541,9 +555,18 @@ export default function App() {
   }, []);
 
   const handleLivePositionSync = useCallback((positionMs: number, playNow: boolean) => {
-    if (Math.abs(timeRef.current - positionMs) > 1500) {
-      timeRef.current = positionMs;
-      setCurrentMs(positionMs);
+    const pos = Math.max(0, positionMs);
+    const prevServerPos = lastServerPosRef.current;
+    // Ignore repeated frozen timestamps (e.g. players reporting 0 while actively playing)
+    const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 400;
+    const isFrozenZeroWhilePlaying = playNow && pos < 250 && timeRef.current > 2200 && !serverMoved;
+
+    if (!isFrozenZeroWhilePlaying && serverMoved) {
+      lastServerPosRef.current = pos;
+      if (Math.abs(timeRef.current - pos) > 900) {
+        timeRef.current = pos;
+        setCurrentMs(pos);
+      }
     }
     setIsPlaying(playNow);
   }, []);

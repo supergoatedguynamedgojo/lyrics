@@ -357,6 +357,9 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
     thread::spawn(move || {
         let mut last_key = String::new();
         let mut last_playing = false;
+        let mut last_pos_ms = 0u64;
+        let mut last_raw_pos_ms = 0u64;
+        let mut last_pos_at = Instant::now();
         let mut last_pos_push = Instant::now() - Duration::from_secs(10);
 
         loop {
@@ -364,6 +367,7 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
                 let key = format!("{}|{}", current.title, current.artist);
                 let forced = state.force_sync.swap(false, Ordering::Relaxed);
                 let changed = forced || key != last_key || current.is_playing != last_playing;
+                let cur_pos = clamp_pos(current.position_ms);
 
                 if changed {
                     println!(
@@ -375,18 +379,38 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
                     );
                     last_key = key;
                     last_playing = current.is_playing;
+                    last_pos_ms = cur_pos;
+                    last_raw_pos_ms = cur_pos;
+                    last_pos_at = Instant::now();
                     last_pos_push = Instant::now();
                     let _ = apply_incoming_track(&state, current);
-                } else if current.is_playing && last_pos_push.elapsed() >= Duration::from_secs(2) {
-                    let pos = clamp_pos(current.position_ms);
-                    {
-                        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.position_ms = pos;
-                        guard.is_playing = current.is_playing;
-                        guard.updated_at = now_ms();
+                } else {
+                    // Only treat position as a real jump/sync when the player actually moved it
+                    let raw_changed = cur_pos.abs_diff(last_raw_pos_ms) > 400;
+                    let expected_pos = if current.is_playing {
+                        last_pos_ms.saturating_add(last_pos_at.elapsed().as_millis() as u64)
+                    } else {
+                        last_pos_ms
+                    };
+                    let drift = cur_pos.abs_diff(expected_pos);
+                    let jumped = raw_changed
+                        && if current.is_playing { drift > 1500 } else { drift > 600 };
+                    let periodic =
+                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_secs(2);
+
+                    if jumped || periodic {
+                        {
+                            let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.position_ms = cur_pos;
+                            guard.is_playing = current.is_playing;
+                            guard.updated_at = now_ms();
+                        }
+                        state.broadcast_position(cur_pos, current.is_playing);
+                        last_pos_ms = cur_pos;
+                        last_raw_pos_ms = cur_pos;
+                        last_pos_at = Instant::now();
+                        last_pos_push = Instant::now();
                     }
-                    state.broadcast_position(pos, current.is_playing);
-                    last_pos_push = Instant::now();
                 }
             } else {
                 state.force_sync.store(false, Ordering::Relaxed);
