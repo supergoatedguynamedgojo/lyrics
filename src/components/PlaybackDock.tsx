@@ -1,13 +1,13 @@
-import { Play, Pause, SkipBack, SkipForward, Flame, Waves, Star, Wind, Zap, Feather, Music, Sparkles } from 'lucide-react';
-import type { SongTrack, VisualMode } from '../types/lyrics';
+import { Play, Pause, SkipBack, SkipForward, Square, Columns2, Sparkles, Focus, Music } from 'lucide-react';
+import type { LyricLayout, SongTrack, VisualMode } from '../types/lyrics';
 import { formatTimeMs } from '../utils/lyricsParser';
-import { VISUAL_MODES } from '../utils/moods';
 
 interface PlaybackDockProps {
   track: SongTrack;
   currentMs: number;
   isPlaying: boolean;
   activeMode: VisualMode;
+  activeLayout: LyricLayout;
   bpm: number;
   onTogglePlay: () => void;
   onSeek: (ms: number) => void;
@@ -15,30 +15,29 @@ interface PlaybackDockProps {
   onNextTrack: () => void;
   onJumpPeak: () => void;
   onSelectMode: (mode: VisualMode) => void;
+  onSelectLayout: (layout: LyricLayout) => void;
   onOpenLyrics: () => void;
 }
 
-const MODE_ICON: Record<VisualMode, React.ReactNode> = {
-  inferno: <Flame size={13} />,
-  tide: <Waves size={13} />,
-  constellation: <Star size={13} />,
-  aurora: <Wind size={13} />,
-  storm: <Zap size={13} />,
-  noir: <Feather size={13} />,
-};
+const LAYOUT_OPTIONS: { id: LyricLayout; label: string; desc: string; icon: React.ReactNode }[] = [
+  { id: 'square', label: 'Poster', desc: 'Multi-line word square', icon: <Square size={12} /> },
+  { id: 'aura', label: 'Aura', desc: 'Cover & scrolling lyrics', icon: <Columns2 size={12} /> },
+  { id: 'stars', label: 'Stars', desc: 'Words as constellations', icon: <Sparkles size={12} /> },
+  { id: 'lens', label: 'Lens', desc: 'Focus blur & highlight box', icon: <Focus size={12} /> },
+];
 
 export function PlaybackDock({
   track,
   currentMs,
   isPlaying,
-  activeMode,
+  activeLayout,
   bpm,
   onTogglePlay,
   onSeek,
   onPrevTrack,
   onNextTrack,
   onJumpPeak,
-  onSelectMode,
+  onSelectLayout,
   onOpenLyrics,
 }: PlaybackDockProps) {
   const safeDur = Math.max(1000, track.durationMs);
@@ -192,30 +191,30 @@ export function PlaybackDock({
             )}
           </div>
 
-          {/* Right: Mode quick switcher */}
+          {/* Right: 4 Signature Layout Modes (matching Poster, Aura, Stars, Lens) */}
           <div
             role="group"
-            aria-label="Visual atmosphere mode"
-            className="hidden lg:flex items-center gap-0.5 p-1 rounded-xl bg-white/[0.05]"
+            aria-label="Lyric display layout"
+            className="hidden md:flex items-center gap-0.5 p-1 rounded-xl bg-white/[0.06] border border-white/[0.06]"
           >
-            {VISUAL_MODES.map((m) => {
-              const active = activeMode === m.id;
+            {LAYOUT_OPTIONS.map((opt) => {
+              const active = activeLayout === opt.id;
               return (
                 <button
-                  key={m.id}
+                  key={opt.id}
                   type="button"
-                  onClick={() => onSelectMode(m.id)}
-                  title={m.description}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-200 whitespace-nowrap shrink-0 ${
+                  onClick={() => onSelectLayout(opt.id)}
+                  title={opt.desc}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-200 whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-white/18 text-white'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-white text-[#040814] shadow-sm'
+                      : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  <span style={{ color: active ? '#FFFFFF' : m.palette.accent }}>
-                    {MODE_ICON[m.id]}
+                  <span style={{ color: active ? '#040814' : 'var(--lf-accent)' }}>
+                    {opt.icon}
                   </span>
-                  <span>{m.shortLabel}</span>
+                  <span>{opt.label}</span>
                 </button>
               );
             })}

@@ -29,10 +29,10 @@ import { LiveBridgePage } from './pages/LiveBridgePage';
 
 const DEFAULT_SETTINGS: VisualSettings = {
   mode: 'inferno',
-  layout: 'cinema',
-  fontStyle: 'oswald',
-  wipeIntensity: 1.1,
-  particleDensity: 1.0,
+  layout: 'square',
+  fontStyle: 'inter-tight',
+  wipeIntensity: 1.0,
+  particleDensity: 0.95,
   reactiveStrength: 1.0,
   showNeighbors: true,
   autoPeakLoop: false,
@@ -691,6 +691,7 @@ export default function App() {
             currentMs={currentMs}
             isPlaying={isPlaying}
             activeMode={settings.mode}
+            activeLayout={settings.layout}
             bpm={bpmDisplay}
             onTogglePlay={handleTogglePlay}
             onSeek={handleSeek}
@@ -698,6 +699,7 @@ export default function App() {
             onNextTrack={() => handleCycleDemo(1)}
             onJumpPeak={handleJumpPeak}
             onSelectMode={handleSelectMode}
+            onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
             onOpenLyrics={() => {
               setLyricsOpen(true);
               setEffectsOpen(false);

@@ -192,29 +192,37 @@ export function EffectsDrawer({
         {/* Layout & Type */}
         <section className="lf-fx-section space-y-3 border-t border-white/8 pt-4">
           <h3 className="text-xs font-medium text-slate-200">Layout &amp; Typography</h3>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-white/6">
-            {(['cinema', 'editorial', 'burst'] as LyricLayout[]).map((lay) => (
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-white/6">
+            {(
+              [
+                { id: 'square', label: 'Poster' },
+                { id: 'aura', label: 'Aura' },
+                { id: 'stars', label: 'Stars' },
+                { id: 'lens', label: 'Lens' },
+              ] as { id: LyricLayout; label: string }[]
+            ).map((lay) => (
               <button
-                key={lay}
+                key={lay.id}
                 type="button"
-                onClick={() => onChange({ layout: lay })}
-                className={`py-1.5 text-xs font-medium rounded-md capitalize transition-colors whitespace-nowrap ${
-                  settings.layout === lay
+                onClick={() => onChange({ layout: lay.id })}
+                className={`py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  settings.layout === lay.id
                     ? 'bg-white text-slate-950'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                {lay}
+                {lay.label}
               </button>
             ))}
           </div>
 
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-white/6">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-white/6">
             {(
               [
-                { id: 'outfit', label: 'Outfit' },
-                { id: 'fraunces', label: 'Fraunces' },
-                { id: 'oswald', label: 'Oswald' },
+                { id: 'inter-tight', label: 'Inter Tight' },
+                { id: 'jakarta', label: 'Jakarta Sans' },
+                { id: 'bricolage', label: 'Bricolage' },
+                { id: 'instrument', label: 'Instrument Serif' },
               ] as { id: FontStyle; label: string }[]
             ).map((f) => (
               <button

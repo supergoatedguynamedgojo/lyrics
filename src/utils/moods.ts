@@ -9,7 +9,7 @@ export interface ModeMeta {
   wipeStyle: string;
   palette: SongMoodProfile['palette'];
   defaultBpm: number;
-  defaultFont: 'outfit' | 'fraunces' | 'oswald';
+  defaultFont: 'inter-tight' | 'jakarta' | 'bricolage' | 'instrument';
 }
 
 export const VISUAL_MODES: ModeMeta[] = [
@@ -29,7 +29,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(255, 224, 194, 0.24)',
     },
     defaultBpm: 112,
-    defaultFont: 'oswald',
+    defaultFont: 'inter-tight',
   },
   {
     id: 'tide',
@@ -47,7 +47,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(186, 230, 253, 0.24)',
     },
     defaultBpm: 92,
-    defaultFont: 'fraunces',
+    defaultFont: 'jakarta',
   },
   {
     id: 'constellation',
@@ -65,7 +65,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(226, 232, 240, 0.22)',
     },
     defaultBpm: 100,
-    defaultFont: 'outfit',
+    defaultFont: 'inter-tight',
   },
   {
     id: 'aurora',
@@ -83,7 +83,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(204, 251, 241, 0.24)',
     },
     defaultBpm: 98,
-    defaultFont: 'outfit',
+    defaultFont: 'jakarta',
   },
   {
     id: 'storm',
@@ -101,7 +101,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(254, 243, 199, 0.22)',
     },
     defaultBpm: 124,
-    defaultFont: 'oswald',
+    defaultFont: 'bricolage',
   },
   {
     id: 'noir',
@@ -119,7 +119,7 @@ export const VISUAL_MODES: ModeMeta[] = [
       unsung: 'rgba(244, 242, 237, 0.22)',
     },
     defaultBpm: 80,
-    defaultFont: 'fraunces',
+    defaultFont: 'instrument',
   },
 ];
 

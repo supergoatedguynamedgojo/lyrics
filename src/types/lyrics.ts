@@ -8,9 +8,9 @@ export type VisualMode =
   | 'storm'
   | 'noir';
 
-export type LyricLayout = 'cinema' | 'editorial' | 'burst';
+export type LyricLayout = 'square' | 'aura' | 'stars' | 'lens';
 
-export type FontStyle = 'outfit' | 'fraunces' | 'oswald';
+export type FontStyle = 'inter-tight' | 'jakarta' | 'bricolage' | 'instrument';
 
 export type AudioSourceMode = 'pulse' | 'preview' | 'file' | 'mic';
 

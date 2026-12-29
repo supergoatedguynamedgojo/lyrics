@@ -253,7 +253,7 @@ export function computeDynamicFontSize(
   viewportWidth: number,
   viewportHeight: number,
   isPeak: boolean,
-  layout: 'cinema' | 'editorial' | 'burst',
+  layout: string,
   manualScale = 1
 ): number {
   const len = Math.max(1, text.trim().length);
@@ -266,7 +266,18 @@ export function computeDynamicFontSize(
   else if (len <= 42) lengthFactor = 0.84;
   else lengthFactor = 0.68;
 
-  const layoutFactor = layout === 'burst' ? 1.18 : layout === 'editorial' ? 0.92 : 1.0;
+  const layoutFactor =
+    layout === 'square' || layout === 'lens'
+      ? 1.15
+      : layout === 'aura'
+        ? 0.86
+        : layout === 'stars'
+          ? 0.92
+          : layout === 'burst'
+            ? 1.18
+            : layout === 'editorial'
+              ? 0.92
+              : 1.0;
   const peakFactor = isPeak ? 1.09 : 1.0;
   const basePx = Math.max(28, Math.min(92, baseMin * 0.095));
 

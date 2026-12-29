@@ -15,6 +15,12 @@ import {
   findActiveLineState,
 } from './lyricAnalyzer';
 import { harmonizeCoverRgb, deriveThemeFromTitle } from './coverPalette';
+import {
+  assignWordRoles,
+  computeConstellationPath,
+  computeSquareWordLayout,
+  partitionWordsIntoRows,
+} from './posterLayout';
 
 test('splitWordIntoSyllables preserves full word reconstruction', () => {
   const words = ['constellation', 'burning', 'fire', 'water', 'ocean', 'shine', 'a'];
@@ -148,4 +154,46 @@ test('harmonizeCoverRgb clamps extreme luminance and keeps vibrant dark-friendly
 
   const derived = deriveThemeFromTitle('Starlight Meridian', 'Kaelen North', 'constellation');
   assert.match(derived.glowRgba(0.5), /^rgba\(\d+, \d+, \d+, 0\.500\)$/);
+});
+
+test('computeSquareWordLayout keeps words in reading order inside one square with varied sizes', () => {
+  const parsed = parseLrcLyrics('[00:01.00]Embers fall across the open floor', 10_000);
+  assert.ok(parsed);
+  const line = parsed.lines[0];
+  const rows = partitionWordsIntoRows(line.words);
+  const flatText = rows.flat().map((w) => w.text);
+  assert.deepEqual(flatText, line.words.map((w) => w.text));
+  assert.ok(rows.length >= 2 && rows.length <= 4);
+
+  const roles = assignWordRoles(line.words, true);
+  assert.ok(roles.includes('hero'));
+  assert.ok(roles.includes('boxed'));
+
+  const box = 480;
+  const layout = computeSquareWordLayout(
+    line,
+    720,
+    450,
+    box,
+    true,
+    1,
+    (text, fontSize) => text.length * fontSize * 0.56
+  );
+
+  assert.equal(layout.words.length, line.words.length);
+  const sizes = layout.words.map((w) => w.fontSize);
+  assert.ok(Math.max(...sizes) > Math.min(...sizes) * 1.25, 'Expected clear height variation between hero & small words');
+  for (const w of layout.words) {
+    assert.ok(w.x >= layout.bounds.x - 16 && w.x + w.width <= layout.bounds.x + layout.bounds.size + 16);
+  }
+});
+
+test('computeConstellationPath plots words sequentially across the sky', () => {
+  const parsed = parseLrcLyrics('[00:01.00]Turn down the lights', 10_000);
+  assert.ok(parsed);
+  const nodes = computeConstellationPath(parsed.lines[0], 1440, 900, 1);
+  assert.equal(nodes.length, 4);
+  for (let i = 1; i < nodes.length; i++) {
+    assert.ok(nodes[i].starX > nodes[i - 1].starX, 'Expected left-to-right singing order');
+  }
 });
