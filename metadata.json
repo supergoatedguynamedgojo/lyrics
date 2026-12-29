@@ -1,0 +1,6 @@
+{
+  "name": "Lyricframe",
+  "description": "Live lyric wallpaper studio with syllable-synced fire, water, and constellation canvas effects, best-part detection, and a real-time /live bridge.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

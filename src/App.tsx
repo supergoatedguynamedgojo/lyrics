@@ -1,0 +1,710 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import gsap from 'gsap';
+import { Minimize2, Loader2 } from 'lucide-react';
+import type {
+  AudioSourceMode,
+  SearchResultItem,
+  SongTrack,
+  VisualMode,
+  VisualSettings,
+} from './types/lyrics';
+import { DEMO_TRACKS, enrichTrack } from './utils/demoTracks';
+import { parseBestLyrics } from './utils/lyricsParser';
+import { MODE_MAP } from './utils/moods';
+import { deriveThemeFromTitle, type CoverTheme } from './utils/coverPalette';
+import { BeatEngine } from './audio/beatEngine';
+import { WallpaperCanvas } from './components/WallpaperCanvas';
+import { TopBar } from './components/TopBar';
+import { SearchBar } from './components/SearchBar';
+import { EffectsDrawer } from './components/EffectsDrawer';
+import { LyricsDrawer } from './components/LyricsDrawer';
+import { PlaybackDock } from './components/PlaybackDock';
+import { SongRevealOverlay } from './components/SongRevealOverlay';
+import { LiveBridgePage } from './pages/LiveBridgePage';
+
+const DEFAULT_SETTINGS: VisualSettings = {
+  mode: 'inferno',
+  layout: 'cinema',
+  fontStyle: 'oswald',
+  wipeIntensity: 1.1,
+  particleDensity: 1.0,
+  reactiveStrength: 1.0,
+  showNeighbors: true,
+  autoPeakLoop: false,
+  autoMoodSync: true,
+  audioOffsetMs: 0,
+  playbackRate: 1.0,
+  bpmOverride: null,
+  manualWordScale: 1.0,
+  showAlbumBackdrop: true,
+  albumBlur: 44,
+  coverTintStrength: 0.45,
+  filmGrain: true,
+};
+
+function getRouteFromPath(): 'studio' | 'live' {
+  if (typeof window === 'undefined') return 'studio';
+  return window.location.pathname.startsWith('/live') ? 'live' : 'studio';
+}
+
+export default function App() {
+  const [route, setRoute] = useState<'studio' | 'live'>(getRouteFromPath);
+  const [track, setTrack] = useState<SongTrack>(DEMO_TRACKS[0]);
+  const [settings, setSettings] = useState<VisualSettings>(DEFAULT_SETTINGS);
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [currentMs, setCurrentMs] = useState(0);
+  const [effectsOpen, setEffectsOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [livePanelOpen, setLivePanelOpen] = useState(false);
+  const [wallpaperMode, setWallpaperMode] = useState(false);
+  const [loadingTrack, setLoadingTrack] = useState(false);
+  const [toastError, setToastError] = useState<string | null>(null);
+
+  const [audioMode, setAudioMode] = useState<AudioSourceMode>('pulse');
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [analyzingAi, setAnalyzingAi] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  const [coverTheme, setCoverTheme] = useState<CoverTheme>(() =>
+    deriveThemeFromTitle(DEMO_TRACKS[0].title, DEMO_TRACKS[0].artist, DEFAULT_SETTINGS.mode)
+  );
+  const [revealKey, setRevealKey] = useState(0);
+  const [modeFlashKey, setModeFlashKey] = useState(0);
+
+  const appRef = useRef<HTMLDivElement | null>(null);
+  const timeRef = useRef<number>(1500);
+  const beatEngineRef = useRef<BeatEngine | null>(null);
+  if (!beatEngineRef.current) {
+    beatEngineRef.current = new BeatEngine();
+  }
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onPop = () => setRoute(getRouteFromPath());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      beatEngineRef.current?.dispose();
+    };
+  }, []);
+
+  // Sync dynamic cover theme accent CSS variables across the entire dark UI
+  useEffect(() => {
+    const root = document.documentElement.style;
+    root.setProperty('--lf-accent', coverTheme.hex);
+    root.setProperty('--lf-accent-rgb', coverTheme.rgb.join(', '));
+  }, [coverTheme]);
+
+  // GSAP staggered entrance for studio chrome on first paint
+  useEffect(() => {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || !appRef.current) return;
+    const ctx = gsap.context(() => {
+      gsap.fromTo(
+        '.lf-boot',
+        { y: -12, opacity: 0 },
+        {
+          y: 0,
+          opacity: 1,
+          duration: 0.72,
+          ease: 'expo.out',
+          stagger: 0.07,
+          clearProps: 'transform,opacity',
+        }
+      );
+    }, appRef);
+    return () => ctx.revert();
+  }, []);
+
+  // Auto-hide toast errors after 5s
+  useEffect(() => {
+    if (!toastError) return;
+    const t = setTimeout(() => setToastError(null), 5000);
+    return () => clearTimeout(t);
+  }, [toastError]);
+
+  const navigate = useCallback((next: 'studio' | 'live') => {
+    const path = next === 'live' ? '/live' : '/';
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setRoute(next);
+    setEffectsOpen(false);
+    setLyricsOpen(false);
+  }, []);
+
+  const applyTrack = useCallback(
+    (nextTrack: SongTrack, startMs = 0, playNow = true) => {
+      setTrack(nextTrack);
+      setRevealKey((k) => k + 1);
+      timeRef.current = startMs;
+      setCurrentMs(startMs);
+      setIsPlaying(playNow);
+      setAiError(null);
+      if (settings.autoMoodSync) {
+        const meta = MODE_MAP[nextTrack.mood.mode] ?? MODE_MAP.inferno;
+        setSettings((prev) => {
+          if (prev.mode !== meta.id) {
+            setModeFlashKey((k) => k + 1);
+          }
+          return {
+            ...prev,
+            mode: meta.id,
+            fontStyle: meta.defaultFont,
+            bpmOverride: null,
+          };
+        });
+      }
+      // Pause any previous audio element if switching songs
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        if (audioMode === 'preview' && nextTrack.previewUrl) {
+          audioElRef.current.src = nextTrack.previewUrl;
+          audioElRef.current.currentTime = startMs / 1000;
+          if (playNow) void audioElRef.current.play().catch(() => {});
+        } else if (audioMode === 'preview') {
+          setAudioMode('pulse');
+          beatEngineRef.current?.usePulseMode();
+        }
+      }
+    },
+    [audioMode, settings.autoMoodSync]
+  );
+
+  const handleSeek = useCallback((ms: number) => {
+    const clamped = Math.max(0, Math.min(track.durationMs, ms));
+    timeRef.current = clamped;
+    setCurrentMs(clamped);
+    if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
+      try {
+        audioElRef.current.currentTime = Math.min(
+          audioElRef.current.duration || clamped / 1000,
+          clamped / 1000
+        );
+      } catch {
+        // ignore seek bounds
+      }
+    }
+  }, [audioMode, track.durationMs]);
+
+  const handleTogglePlay = useCallback(() => {
+    setIsPlaying((prev) => {
+      const next = !prev;
+      if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
+        if (next) void audioElRef.current.play().catch(() => {});
+        else audioElRef.current.pause();
+      }
+      return next;
+    });
+  }, [audioMode]);
+
+  const handleJumpPeak = useCallback(() => {
+    const peak = track.highlights[0];
+    if (peak) handleSeek(peak.startMs);
+  }, [handleSeek, track.highlights]);
+
+  const handleCycleDemo = useCallback(
+    (delta: number) => {
+      const idx = DEMO_TRACKS.findIndex((d) => d.id === track.id);
+      const nextIdx =
+        idx === -1 ? 0 : (idx + delta + DEMO_TRACKS.length) % DEMO_TRACKS.length;
+      applyTrack(DEMO_TRACKS[nextIdx], 0, true);
+    },
+    [applyTrack, track.id]
+  );
+
+  const handleSelectMode = useCallback((mode: VisualMode) => {
+    const meta = MODE_MAP[mode];
+    setSettings((prev) => {
+      if (prev.mode !== mode) {
+        setModeFlashKey((k) => k + 1);
+      }
+      return { ...prev, mode, fontStyle: meta.defaultFont };
+    });
+  }, []);
+
+  const handleSearchSelect = useCallback(
+    async (item: SearchResultItem) => {
+      setLoadingTrack(true);
+      setToastError(null);
+      try {
+        const res = await fetch('/api/lyrics/fetch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            durationMs: item.durationMs,
+            lrclibId: item.lrclibId,
+            neteaseId: item.neteaseId,
+            artworkUrl: item.artworkUrl,
+            previewUrl: item.previewUrl,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.track) {
+          setToastError(data?.error || 'Could not load lyrics for that song.');
+          return;
+        }
+        applyTrack(data.track as SongTrack, 0, true);
+      } catch {
+        setToastError('Network error while loading lyrics.');
+      } finally {
+        setLoadingTrack(false);
+      }
+    },
+    [applyTrack]
+  );
+
+  const handleImportCustomLyrics = useCallback(
+    (title: string, artist: string, raw: string) => {
+      const parsed = parseBestLyrics(
+        {
+          yrc: /^\[\d+,\d+\]\(\d+,\d+,\d+\)/m.test(raw) ? raw : null,
+          enhancedLrc: /<\d{1,2}:\d{2}/.test(raw) ? raw : null,
+          lrc: /^\[\d{1,2}:\d{2}/m.test(raw) ? raw : null,
+          plain: raw,
+        },
+        180_000
+      );
+      if (parsed.lines.length === 0) {
+        setToastError('No readable lyrics lines found.');
+        return;
+      }
+      const nextTrack = enrichTrack({
+        id: `custom-${Date.now()}`,
+        title,
+        artist,
+        durationMs: parsed.durationMs,
+        source:
+          parsed.syncTier === 'syllable'
+            ? 'Custom ELRC/YRC'
+            : parsed.syncTier === 'line'
+              ? 'Custom LRC'
+              : 'Custom Text',
+        syncTier: parsed.syncTier,
+        isEstimatedTiming: parsed.isEstimatedTiming,
+        lines: parsed.lines,
+      });
+      applyTrack(nextTrack, 0, true);
+    },
+    [applyTrack]
+  );
+
+  const handleAudioModeChange = useCallback(
+    async (mode: AudioSourceMode) => {
+      setAudioError(null);
+      const engine = beatEngineRef.current;
+      if (!engine) return;
+
+      if (mode === 'pulse') {
+        engine.usePulseMode();
+        if (audioElRef.current) audioElRef.current.pause();
+        setAudioMode('pulse');
+        return;
+      }
+
+      if (mode === 'mic') {
+        const res = await engine.connectMicrophone();
+        if (!res.ok) {
+          setAudioError(res.error || 'Could not enable microphone.');
+          return;
+        }
+        setAudioMode('mic');
+        return;
+      }
+
+      if (mode === 'preview' && track.previewUrl && audioElRef.current) {
+        const el = audioElRef.current;
+        el.crossOrigin = 'anonymous';
+        el.src = track.previewUrl;
+        el.currentTime = 0;
+        engine.connectAudioElement(el);
+        try {
+          await el.play();
+          setAudioMode('preview');
+          setIsPlaying(true);
+        } catch {
+          setAudioError('Audio preview playback was blocked by browser policy.');
+        }
+      }
+    },
+    [track.previewUrl]
+  );
+
+  const handleUploadAudio = useCallback(async (file: File) => {
+    setAudioError(null);
+    const engine = beatEngineRef.current;
+    const el = audioElRef.current;
+    if (!engine || !el) return;
+    const url = URL.createObjectURL(file);
+    el.src = url;
+    el.currentTime = 0;
+    engine.connectAudioElement(el);
+    try {
+      await el.play();
+      setAudioMode('file');
+      setIsPlaying(true);
+      timeRef.current = 0;
+      setCurrentMs(0);
+    } catch {
+      setAudioError('Could not play the selected audio file.');
+    }
+  }, []);
+
+  const handleAnalyzeWithAi = useCallback(async () => {
+    setAnalyzingAi(true);
+    setAiError(null);
+    try {
+      const res = await fetch('/api/analyze-song', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: track.title,
+          artist: track.artist,
+          lines: track.lines.map((l) => l.text),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiError(data?.error || 'Mood analysis failed.');
+        return;
+      }
+      const nextMood = data.mood ?? track.mood;
+      const aiHighlights = Array.isArray(data.highlights)
+        ? data.highlights.map(
+            (h: {
+              id: string;
+              label: string;
+              reason: string;
+              startLineIndex: number;
+              endLineIndex: number;
+              score: number;
+            }) => {
+              const sLine = track.lines[h.startLineIndex] ?? track.lines[0];
+              const eLine = track.lines[h.endLineIndex] ?? sLine;
+              return {
+                ...h,
+                startMs: sLine.startMs,
+                endMs: eLine.endMs,
+              };
+            }
+          )
+        : track.highlights;
+
+      const updatedLines = track.lines.map((line) => {
+        const hit = aiHighlights.find(
+          (hl: { startLineIndex: number; endLineIndex: number; label: string }) =>
+            line.index >= hl.startLineIndex && line.index <= hl.endLineIndex
+        );
+        return {
+          ...line,
+          isPeak: Boolean(hit),
+          sectionLabel: hit?.label,
+        };
+      });
+
+      setTrack((prev) => ({
+        ...prev,
+        mood: nextMood,
+        highlights: aiHighlights,
+        lines: updatedLines,
+        aiAnalyzed: true,
+      }));
+      const meta = MODE_MAP[nextMood.mode as VisualMode] ?? MODE_MAP.inferno;
+      setModeFlashKey((k) => k + 1);
+      setSettings((prev) => ({
+        ...prev,
+        mode: meta.id,
+        fontStyle: meta.defaultFont,
+        bpmOverride: null,
+      }));
+    } catch {
+      setAiError('Could not connect to AI mood analysis.');
+    } finally {
+      setAnalyzingAi(false);
+    }
+  }, [track]);
+
+  const handleLiveTrackReceived = useCallback(
+    (incoming: SongTrack, positionMs: number, playNow: boolean) => {
+      setTrack((prev) => {
+        if (prev.title === incoming.title && prev.artist === incoming.artist && prev.source === incoming.source) {
+          if (Math.abs(timeRef.current - positionMs) > 4000) {
+            timeRef.current = positionMs;
+          }
+          setIsPlaying(playNow);
+          return prev;
+        }
+        timeRef.current = positionMs;
+        setCurrentMs(positionMs);
+        setIsPlaying(playNow);
+        setRevealKey((k) => k + 1);
+        const meta = MODE_MAP[incoming.mood.mode] ?? MODE_MAP.inferno;
+        setSettings((s) => {
+          if (!s.autoMoodSync) return s;
+          if (s.mode !== meta.id) setModeFlashKey((k) => k + 1);
+          return { ...s, mode: meta.id, fontStyle: meta.defaultFont, bpmOverride: null };
+        });
+        return incoming;
+      });
+    },
+    []
+  );
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setWallpaperMode(false);
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (wallpaperMode) {
+          setWallpaperMode(false);
+          if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+        } else {
+          setEffectsOpen(false);
+          setLyricsOpen(false);
+          setLivePanelOpen(false);
+        }
+        return;
+      }
+
+      if (inInput) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.key.toLowerCase() === 'f') {
+        setWallpaperMode((prev) => !prev);
+      } else if (e.key.toLowerCase() === 'p') {
+        handleJumpPeak();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleJumpPeak, handleTogglePlay, wallpaperMode]);
+
+  const enterWallpaper = () => {
+    setWallpaperMode(true);
+    setEffectsOpen(false);
+    setLyricsOpen(false);
+    setLivePanelOpen(false);
+    if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+      void document.documentElement.requestFullscreen().catch(() => {});
+    }
+  };
+
+  const exitWallpaper = () => {
+    setWallpaperMode(false);
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  const bpmDisplay = settings.bpmOverride ?? track.mood.bpm;
+
+  return (
+    <div
+      ref={appRef}
+      className="relative w-screen h-screen overflow-hidden bg-[#03050C] text-[#F8FAFC]"
+      data-route={route}
+      data-mode={settings.mode}
+      data-playing={String(isPlaying)}
+    >
+      {/* Hidden audio element for preview / uploaded file FFT */}
+      <audio
+        ref={audioElRef}
+        crossOrigin="anonymous"
+        className="hidden"
+        onTimeUpdate={(e) => {
+          if (audioMode === 'file' || audioMode === 'preview') {
+            timeRef.current = e.currentTarget.currentTime * 1000;
+          }
+        }}
+      />
+
+      {/* Full-bleed Live Wallpaper Canvas */}
+      <div className="fixed inset-0 z-0">
+        <WallpaperCanvas
+          track={track}
+          settings={settings}
+          isPlaying={isPlaying}
+          timeRef={timeRef}
+          beatEngine={beatEngineRef.current!}
+          onBeatTick={setCurrentMs}
+          onCoverThemeChange={setCoverTheme}
+        />
+      </div>
+
+      {/* GSAP 3D cover reveal card & mode transition pulse */}
+      <SongRevealOverlay
+        track={track}
+        coverTheme={coverTheme}
+        revealKey={revealKey}
+        modeFlashKey={modeFlashKey}
+      />
+
+      {/* Wallpaper Mode discreet exit */}
+      {wallpaperMode && (
+        <button
+          type="button"
+          onClick={exitWallpaper}
+          aria-label="Exit wallpaper mode"
+          className="fixed top-4 right-4 z-50 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white opacity-30 hover:opacity-100 transition-opacity"
+        >
+          <Minimize2 size={13} />
+          <span>Exit</span>
+        </button>
+      )}
+
+      {/* Standard Studio & Live Chrome */}
+      {!wallpaperMode && (
+        <>
+          <TopBar
+            route={route}
+            onNavigate={navigate}
+            effectsOpen={effectsOpen}
+            lyricsOpen={lyricsOpen}
+            onToggleEffects={() => {
+              setEffectsOpen((o) => !o);
+              setLyricsOpen(false);
+            }}
+            onToggleLyrics={() => {
+              setLyricsOpen((o) => !o);
+              setEffectsOpen(false);
+            }}
+            onEnterWallpaper={enterWallpaper}
+          />
+
+          {route === 'studio' && (
+            <div className="lf-boot fixed top-16 left-5 right-5 z-20 flex flex-wrap items-center justify-between gap-3 pointer-events-none">
+              <div className="pointer-events-auto w-full max-w-md">
+                <SearchBar
+                  onSelectSong={handleSearchSelect}
+                  loadingTrack={loadingTrack}
+                  inputRef={searchInputRef}
+                />
+              </div>
+              <div className="hidden md:flex items-center gap-2 text-xs text-slate-200/95 px-3 py-1.5 rounded-lg bg-[#040916]/55 backdrop-blur-md border border-white/10">
+                <span
+                  className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: 'var(--lf-accent)' }}
+                  aria-hidden="true"
+                />
+                <span>{MODE_MAP[settings.mode].moodName}</span>
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span>{MODE_MAP[settings.mode].wipeStyle}</span>
+                {track.aiAnalyzed && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span style={{ color: coverTheme.softHex }}>AI tuned</span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {route === 'live' && (
+            <LiveBridgePage
+              onTrackReceived={handleLiveTrackReceived}
+              currentTrack={track}
+              activeMode={settings.mode}
+              onSelectMode={handleSelectMode}
+              panelOpen={livePanelOpen}
+              onTogglePanel={setLivePanelOpen}
+              wallpaperMode={wallpaperMode}
+            />
+          )}
+
+          {loadingTrack && (
+            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-xl bg-[#040916]/85 backdrop-blur-xl border border-white/15 text-xs text-white shadow-2xl">
+              <Loader2 size={14} className="animate-spin" style={{ color: 'var(--lf-accent)' }} />
+              <span>Fetching best syllable &amp; synced lyrics...</span>
+            </div>
+          )}
+
+          {toastError && (
+            <div
+              role="alert"
+              className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-rose-950/90 backdrop-blur-xl border border-rose-400/30 text-xs text-rose-100 shadow-xl"
+            >
+              {toastError}
+            </div>
+          )}
+
+          <EffectsDrawer
+            open={effectsOpen}
+            onClose={() => setEffectsOpen(false)}
+            settings={settings}
+            onChange={(patch) =>
+              setSettings((prev) => {
+                if (patch.mode && patch.mode !== prev.mode) {
+                  setModeFlashKey((k) => k + 1);
+                }
+                return { ...prev, ...patch };
+              })
+            }
+            audioMode={audioMode}
+            onAudioModeChange={handleAudioModeChange}
+            onUploadAudio={handleUploadAudio}
+            hasPreviewUrl={Boolean(track.previewUrl)}
+            audioError={audioError}
+            analyzingAi={analyzingAi}
+            aiError={aiError}
+            onAnalyzeWithAi={() => void handleAnalyzeWithAi()}
+            detectedBpm={track.mood.bpm}
+          />
+
+          <LyricsDrawer
+            open={lyricsOpen}
+            onClose={() => setLyricsOpen(false)}
+            track={track}
+            currentMs={currentMs}
+            onSeek={handleSeek}
+            onSelectTrack={(t) => applyTrack(t, 0, true)}
+            onImportCustomLyrics={handleImportCustomLyrics}
+          />
+
+          <PlaybackDock
+            track={track}
+            currentMs={currentMs}
+            isPlaying={isPlaying}
+            activeMode={settings.mode}
+            bpm={bpmDisplay}
+            onTogglePlay={handleTogglePlay}
+            onSeek={handleSeek}
+            onPrevTrack={() => handleCycleDemo(-1)}
+            onNextTrack={() => handleCycleDemo(1)}
+            onJumpPeak={handleJumpPeak}
+            onSelectMode={handleSelectMode}
+            onOpenLyrics={() => {
+              setLyricsOpen(true);
+              setEffectsOpen(false);
+            }}
+          />
+        </>
+      )}
+    </div>
+  );
+}
