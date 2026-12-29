@@ -18,6 +18,8 @@ export interface PosterWordBox {
   italic: boolean;
   scaleX: number; // subtle editorial width variation (0.94..1.08)
   letterSpacing: number;
+  rotationRad: number; // subtle editorial tilt (-0.06..+0.06 rad)
+  depth: number; // 3D extrusion depth multiplier (0.44..1.0)
   syllableBoxes: {
     text: string;
     x: number;
@@ -25,6 +27,21 @@ export interface PosterWordBox {
     startMs: number;
     endMs: number;
   }[];
+}
+
+export interface LensFocusState {
+  state: 'past' | 'active' | 'upcoming';
+  blurPx: number;
+  opacity: number;
+  zLift: number;
+}
+
+export interface LensRibbonWordBox extends PosterWordBox {
+  perspectiveScale: number; // shrinks gently away to the right into 3D depth
+  curveOffsetY: number; // curved lens barrel vertical bow
+  curveTiltRad: number; // radial glass arc roll
+  skewY: number; // oblique 3D yaw-right baseline tilt
+  yawFactor: number; // normalized lens coordinate u (-1.6..+1.8)
 }
 
 export interface ConstellationWordNode {
@@ -292,6 +309,27 @@ export function computeSquareWordLayout(
         return box;
       });
 
+      // Deterministic subtle editorial tilt (-3.4°..+3.4°) and 3D extrusion depth
+      const seedAngle = Math.sin((line.index + 1) * 1.9 + item.idx * 2.7 + r.rIdx * 1.3);
+      const sign = seedAngle >= 0 ? 1 : -1;
+      const tiltMag =
+        item.role === 'hero'
+          ? 0.022 + Math.abs(Math.sin(item.idx * 1.3 + line.index)) * 0.018
+          : item.role === 'accent'
+            ? 0.032 + Math.abs(Math.cos(item.idx * 2.1 + line.index)) * 0.024
+            : item.role === 'small'
+              ? Math.abs(seedAngle) * 0.018
+              : 0.016 + Math.abs(seedAngle) * 0.028;
+      const rotationRad = Number((sign * tiltMag).toFixed(4));
+      const depth =
+        item.role === 'hero'
+          ? 1.0
+          : item.role === 'accent'
+            ? 0.8
+            : item.role === 'small'
+              ? 0.44
+              : 0.64;
+
       placed.push({
         wordIndex: item.idx,
         word: item.word,
@@ -308,6 +346,8 @@ export function computeSquareWordLayout(
         italic: item.italic,
         scaleX: item.scaleX,
         letterSpacing,
+        rotationRad,
+        depth,
         syllableBoxes,
       });
 
@@ -321,6 +361,170 @@ export function computeSquareWordLayout(
     words: placed,
     bounds: { x: centerX - safeBox * 0.5, y: centerY - safeBox * 0.5, size: safeBox },
   };
+}
+
+/**
+ * Asymmetric optical rack-focus physics for Lens & depth layouts:
+ * words already played stay clearer with light softness, while upcoming words
+ * sit further out-of-focus until the camera lens racks onto them.
+ */
+export function computeWordLensFocus(
+  wordIndex: number,
+  activeWordIndex: number,
+  isIntro: boolean
+): LensFocusState {
+  if (isIntro) {
+    return { state: 'upcoming', blurPx: 0, opacity: 0.88, zLift: 0.35 };
+  }
+  const delta = wordIndex - activeWordIndex;
+  if (delta === 0) {
+    return { state: 'active', blurPx: 0, opacity: 1.0, zLift: 1.0 };
+  }
+  if (delta < 0) {
+    const dist = Math.abs(delta);
+    return {
+      state: 'past',
+      blurPx: Math.min(1.6, 0.35 + dist * 0.28),
+      opacity: Math.max(0.56, 0.88 - dist * 0.08),
+      zLift: Math.max(0.16, 0.42 - dist * 0.08),
+    };
+  }
+  const dist = delta;
+  return {
+    state: 'upcoming',
+    blurPx: Math.min(7.8, 2.9 + dist * 1.45),
+    opacity: Math.max(0.18, 0.48 - dist * 0.09),
+    zLift: 0,
+  };
+}
+
+/**
+ * Single-line curved cinema lens layout: keeps every word on ONE horizontal line,
+ * smoothly tracking the active word into the lens sweet spot while tilting the line
+ * in 3D perspective to the right as if viewing through curved optical glass.
+ */
+export function computeCurvedLensLineLayout(
+  line: LyricLine,
+  viewportW: number,
+  viewportH: number,
+  focusWordFloat: number,
+  manualScale: number,
+  measure: TextMeasureFn
+): {
+  words: LensRibbonWordBox[];
+  focusAnchorX: number;
+  focusAnchorY: number;
+} {
+  const words = line.words;
+  const focusAnchorX = viewportW * 0.4;
+  const focusAnchorY = viewportH * 0.49;
+
+  if (words.length === 0) {
+    return { words: [], focusAnchorX, focusAnchorY };
+  }
+
+  const clampedScale = Math.max(0.75, Math.min(1.25, manualScale));
+  const roles = assignWordRoles(words, false);
+  const baseFont = Math.max(36, Math.min(104, viewportW * 0.066)) * clampedScale;
+
+  // Measure every word strictly on ONE horizontal row with expressive height hierarchy
+  const measured = words.map((word, idx) => {
+    const role = roles[idx];
+    const mult =
+      role === 'hero'
+        ? 1.18
+        : role === 'accent'
+          ? 1.05
+          : role === 'small'
+            ? 0.78
+            : 0.94;
+    const fontSize = Math.max(24, baseFont * mult);
+    const weight = role === 'hero' ? 900 : role === 'accent' ? 800 : role === 'small' ? 600 : 750;
+    const italic = role === 'accent';
+    const letterSpacing = fontSize >= 56 ? -fontSize * 0.036 : -fontSize * 0.02;
+    const width = measure(word.text, fontSize, weight, italic, letterSpacing);
+    return { word, idx, role, fontSize, weight, italic, letterSpacing, width };
+  });
+
+  const gap = Math.max(18, baseFont * 0.36);
+  const rawCenters: number[] = [];
+  let cursor = 0;
+  for (const m of measured) {
+    rawCenters.push(cursor + m.width * 0.5);
+    cursor += m.width + gap;
+  }
+
+  // Continuously interpolate camera focus center along the single horizontal line
+  const maxIdx = Math.max(0, measured.length - 1);
+  const clampedFloat = Math.max(0, Math.min(maxIdx, focusWordFloat));
+  const lo = Math.floor(clampedFloat);
+  const hi = Math.min(maxIdx, lo + 1);
+  const frac = clampedFloat - lo;
+  const focusLinearX = rawCenters[lo] + (rawCenters[hi] - rawCenters[lo]) * frac;
+
+  const lensRadiusX = Math.max(260, viewportW * 0.44);
+  const placed: LensRibbonWordBox[] = measured.map((m, idx) => {
+    const rawDx = rawCenters[idx] - focusLinearX;
+    const u = Math.max(-1.6, Math.min(1.9, rawDx / lensRadiusX));
+
+    // Curved optical radial compression near edges of the curved lens
+    const radialCompress = 0.96 - Math.min(0.24, Math.abs(u) * 0.095);
+    const screenCenterX = focusAnchorX + rawDx * radialCompress;
+
+    // 3D tilt-right perspective: upcoming words to the right recede gently into depth
+    const perspectiveScale = Math.max(0.56, Math.min(1.16, 1 / (1 + u * 0.32)));
+
+    // Curved glass barrel arc: gently bows forward at active focus & curves back at far rims
+    const curveOffsetY = -u * Math.abs(u) * 18 - u * u * 15 - u * 12;
+
+    // 3D oblique baseline tilt toward the upper-right horizon
+    const skewY = Math.max(-0.18, Math.min(-0.04, -0.105 - u * 0.028));
+    const curveTiltRad = Math.max(-0.14, Math.min(0.12, -u * 0.05));
+
+    const screenCenterY = focusAnchorY + curveOffsetY;
+    const baselineY = screenCenterY + m.fontSize * 0.32;
+    const wordX = screenCenterX - m.width * 0.5;
+
+    const syllWidths = m.word.syllables.map((s) =>
+      Math.max(1, measure(s.text, m.fontSize, m.weight, m.italic, m.letterSpacing))
+    );
+    const sumSw = syllWidths.reduce((a, b) => a + b, 0) || 1;
+    let sx = wordX;
+    const syllableBoxes = m.word.syllables.map((s, si) => {
+      const sw = (syllWidths[si] / sumSw) * m.width;
+      const box = { text: s.text, x: sx, width: sw, startMs: s.startMs, endMs: s.endMs };
+      sx += sw;
+      return box;
+    });
+
+    return {
+      wordIndex: idx,
+      word: m.word,
+      text: m.word.text,
+      role: m.role,
+      row: 0,
+      x: wordX,
+      y: baselineY,
+      centerX: screenCenterX,
+      centerY: screenCenterY,
+      width: m.width,
+      fontSize: m.fontSize,
+      fontWeight: m.weight,
+      italic: m.italic,
+      scaleX: 1.0,
+      letterSpacing: m.letterSpacing,
+      rotationRad: curveTiltRad,
+      depth: m.role === 'hero' ? 1.0 : m.role === 'accent' ? 0.85 : m.role === 'small' ? 0.55 : 0.72,
+      perspectiveScale,
+      curveOffsetY,
+      curveTiltRad,
+      skewY,
+      yawFactor: u,
+      syllableBoxes,
+    };
+  });
+
+  return { words: placed, focusAnchorX, focusAnchorY };
 }
 
 /**

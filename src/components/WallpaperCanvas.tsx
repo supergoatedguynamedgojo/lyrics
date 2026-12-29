@@ -9,7 +9,7 @@ import { BeatEngine } from '../audio/beatEngine';
 import { LyricWallpaperEngine } from '../canvas/LyricWallpaperEngine';
 
 interface WallpaperCanvasProps {
-  track: SongTrack;
+  track: SongTrack | null;
   settings: VisualSettings;
   isPlaying: boolean;
   timeRef: React.MutableRefObject<number>;
@@ -32,7 +32,7 @@ export function WallpaperCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<LyricWallpaperEngine | null>(null);
 
-  const trackRef = useRef(track);
+  const trackRef = useRef<SongTrack | null>(track);
   const settingsRef = useRef(settings);
   const playingRef = useRef(isPlaying);
   const onTickRef = useRef(onBeatTick);
@@ -82,7 +82,7 @@ export function WallpaperCanvas({
       const curTrack = trackRef.current;
       const curSettings = settingsRef.current;
 
-      if (playingRef.current) {
+      if (curTrack && playingRef.current) {
         const nextMs = timeRef.current + dtSec * 1000 * curSettings.playbackRate;
         const primaryPeak = curTrack.highlights[0];
         if (curSettings.autoPeakLoop && primaryPeak) {
@@ -101,7 +101,7 @@ export function WallpaperCanvas({
       engine.renderFrame(
         curTrack,
         timeRef.current,
-        playingRef.current,
+        Boolean(curTrack) && playingRef.current,
         curSettings,
         beatEngine,
         now / 1000,
@@ -131,13 +131,17 @@ export function WallpaperCanvas({
     const engine = engineRef.current;
     if (!engine) return;
 
-    const fallback = deriveThemeFromTitle(track.title, track.artist, settings.mode);
+    const fallback = deriveThemeFromTitle(
+      track?.title ?? 'Lyricframe',
+      track?.artist ?? 'Live Standby',
+      settings.mode
+    );
     coverImageRef.current = null;
     coverThemeRef.current = fallback;
     engine.setCoverVisuals(null, fallback, settingsRef.current.albumBlur);
     onThemeRef.current?.(fallback);
 
-    if (track.artworkUrl) {
+    if (track?.artworkUrl) {
       void extractCoverThemeFromImage(track.artworkUrl).then((res) => {
         if (cancelled || !res || !engineRef.current) return;
         coverImageRef.current = res.image;
@@ -150,7 +154,7 @@ export function WallpaperCanvas({
     return () => {
       cancelled = true;
     };
-  }, [track.id, track.artworkUrl, track.title, track.artist, settings.mode]);
+  }, [track?.id, track?.artworkUrl, track?.title, track?.artist, settings.mode]);
 
   // Rebuild blurred backdrop locally when only the blur slider changes
   useEffect(() => {

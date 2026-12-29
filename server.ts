@@ -1,15 +1,22 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { fetchBestSongLyrics, searchSongs } from './server/lyricsService';
 import { buildDirectoryZip } from './server/zipHelper';
 import { DEMO_TRACKS } from './src/utils/demoTracks';
 import { createMoodProfile } from './src/utils/moods';
-import type { LiveBridgePayload, VisualMode } from './src/types/lyrics';
+import type {
+  LiveBridgeCommandAction,
+  LiveBridgePayload,
+  LiveBridgePresence,
+  VisualMode,
+} from './src/types/lyrics';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -26,38 +33,97 @@ const ai = geminiKey
     })
   : null;
 
-// In-memory real-time /live bridge state + SSE subscribers
+// In-memory real-time /live bridge state (starts completely empty — no sample song in live mode)
 let liveState: LiveBridgePayload = {
-  title: DEMO_TRACKS[0].title,
-  artist: DEMO_TRACKS[0].artist,
-  album: DEMO_TRACKS[0].album,
+  title: '',
+  artist: '',
   positionMs: 0,
-  durationMs: DEMO_TRACKS[0].durationMs,
-  isPlaying: true,
-  source: 'Showcase Ready',
+  durationMs: 0,
+  isPlaying: false,
+  source: 'Waiting for bridge',
+  status: 'idle',
   updatedAt: Date.now(),
-  track: DEMO_TRACKS[0],
+  track: null,
   error: null,
 };
 
+let latestFetchSeq = 0;
 const sseClients = new Set<express.Response>();
+const browserSockets = new Set<WebSocket>();
+const bridgeSockets = new Set<WebSocket>();
+
+function getPresence(): LiveBridgePresence {
+  return {
+    bridgeConnected: bridgeSockets.size > 0,
+    bridgeCount: bridgeSockets.size,
+    viewerCount: browserSockets.size,
+  };
+}
+
+function safeSendWs(ws: WebSocket, message: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(message));
+    } catch {
+      // socket closing
+    }
+  }
+}
+
+function broadcastPresence(): void {
+  const payload = { type: 'presence', ...getPresence() };
+  for (const ws of browserSockets) safeSendWs(ws, payload);
+  for (const ws of bridgeSockets) safeSendWs(ws, payload);
+}
 
 function broadcastLiveState(payload: LiveBridgePayload): void {
-  const frame = `event: track\ndata: ${JSON.stringify(payload)}\n\n`;
+  const sseFrame = `event: track\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of sseClients) {
     try {
-      res.write(frame);
+      res.write(sseFrame);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+  const wsMsg = { type: 'track', state: payload, presence: getPresence() };
+  for (const ws of browserSockets) safeSendWs(ws, wsMsg);
+}
+
+function broadcastPositionDelta(positionMs: number, isPlaying: boolean): void {
+  const updatedAt = Date.now();
+  const wsMsg = { type: 'position', positionMs, isPlaying, updatedAt };
+  for (const ws of browserSockets) safeSendWs(ws, wsMsg);
+  const sseFrame = `event: position\ndata: ${JSON.stringify({ positionMs, isPlaying, updatedAt })}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(sseFrame);
     } catch {
       sseClients.delete(res);
     }
   }
 }
 
-function verifyBridgeToken(req: express.Request): boolean {
+function broadcastCommandToBridges(action: LiveBridgeCommandAction, positionMs?: number): number {
+  const payload = {
+    type: 'command',
+    action,
+    ...(typeof positionMs === 'number' ? { positionMs } : {}),
+    ts: Date.now(),
+  };
+  let delivered = 0;
+  for (const ws of bridgeSockets) {
+    if (ws.readyState === WebSocket.OPEN) {
+      safeSendWs(ws, payload);
+      delivered += 1;
+    }
+  }
+  return delivered;
+}
+
+function verifyTokenValue(candidate: string): boolean {
   const expected = process.env.LIVE_BRIDGE_TOKEN?.trim();
   if (!expected) return true; // Optional token when running locally in preview
-  const authHeader = req.headers.authorization ?? '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = candidate.trim();
   if (!token) return false;
   const a = Buffer.from(token);
   const b = Buffer.from(expected);
@@ -65,12 +131,153 @@ function verifyBridgeToken(req: express.Request): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+function verifyBridgeToken(req: express.Request): boolean {
+  const authHeader = req.headers.authorization ?? '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+  return verifyTokenValue(bearer);
+}
+
+function handleIncomingLiveTrack(input: {
+  title: string;
+  artist: string;
+  album?: string;
+  positionMs: number;
+  durationMs?: number;
+  isPlaying: boolean;
+  source: string;
+}): { accepted: boolean; immediateState: LiveBridgePayload; queuedFetch: boolean } {
+  const title = input.title.trim().slice(0, 160);
+  const artist = input.artist.trim().slice(0, 160);
+  const positionMs = Math.max(0, Math.min(3_600_000, Number.isFinite(input.positionMs) ? input.positionMs : 0));
+  const durationMs =
+    typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs > 0
+      ? Math.min(3_600_000, input.durationMs)
+      : undefined;
+  const isPlaying = Boolean(input.isPlaying);
+  const source = input.source.trim().slice(0, 60) || 'Live Bridge';
+  const album = input.album?.trim().slice(0, 140) || undefined;
+
+  const sameSong =
+    Boolean(liveState.title) &&
+    liveState.title.toLowerCase() === title.toLowerCase() &&
+    liveState.artist.toLowerCase() === artist.toLowerCase();
+
+  if (sameSong) {
+    liveState = {
+      ...liveState,
+      positionMs,
+      durationMs: durationMs ?? liveState.durationMs,
+      isPlaying,
+      source,
+      updatedAt: Date.now(),
+    };
+    if (liveState.track) {
+      broadcastPositionDelta(positionMs, isPlaying);
+    } else {
+      broadcastLiveState(liveState);
+    }
+    return { accepted: true, immediateState: liveState, queuedFetch: false };
+  }
+
+  // New song: update state IMMEDIATELY & respond fast without blocking on upstream lyric APIs
+  const seq = ++latestFetchSeq;
+  const startedAt = Date.now();
+  liveState = {
+    title,
+    artist,
+    album,
+    positionMs,
+    durationMs: durationMs ?? 180_000,
+    isPlaying,
+    source,
+    status: 'fetching',
+    updatedAt: startedAt,
+    track: null,
+    error: null,
+  };
+  broadcastLiveState(liveState);
+
+  // Check starter match instantaneously, otherwise run lyric waterfall asynchronously
+  const demoMatch = DEMO_TRACKS.find(
+    (d) =>
+      d.title.toLowerCase() === title.toLowerCase() &&
+      (!artist || d.artist.toLowerCase() === artist.toLowerCase())
+  );
+
+  if (demoMatch) {
+    liveState = {
+      ...liveState,
+      artist: demoMatch.artist,
+      album: demoMatch.album ?? album,
+      durationMs: demoMatch.durationMs,
+      status: 'ready',
+      track: demoMatch,
+      updatedAt: Date.now(),
+      error: null,
+    };
+    broadcastLiveState(liveState);
+    return { accepted: true, immediateState: liveState, queuedFetch: false };
+  }
+
+  void fetchBestSongLyrics({
+    title,
+    artist,
+    album,
+    durationMs,
+  })
+    .then((fetched) => {
+      if (seq !== latestFetchSeq) return; // stale song fetch superseded
+      const elapsed = liveState.isPlaying ? Math.max(0, Date.now() - liveState.updatedAt) : 0;
+      const syncedPos = Math.min(
+        fetched?.durationMs ?? liveState.durationMs ?? 180_000,
+        (liveState.positionMs ?? 0) + elapsed
+      );
+      if (fetched) {
+        liveState = {
+          title,
+          artist: fetched.artist || artist,
+          album: fetched.album ?? album,
+          positionMs: syncedPos,
+          durationMs: fetched.durationMs,
+          isPlaying: liveState.isPlaying,
+          source: liveState.source,
+          status: 'ready',
+          updatedAt: Date.now(),
+          track: fetched,
+          error: null,
+        };
+      } else {
+        liveState = {
+          ...liveState,
+          status: 'error',
+          track: null,
+          updatedAt: Date.now(),
+          error: `No synced lyrics found for "${title}"${artist ? ` by ${artist}` : ''}.`,
+        };
+      }
+      broadcastLiveState(liveState);
+    })
+    .catch(() => {
+      if (seq !== latestFetchSeq) return;
+      liveState = {
+        ...liveState,
+        status: 'error',
+        track: null,
+        updatedAt: Date.now(),
+        error: `Could not reach lyrics providers for "${title}".`,
+      };
+      broadcastLiveState(liveState);
+    });
+
+  return { accepted: true, immediateState: liveState, queuedFetch: true };
+}
+
 // -----------------------------------------------------------------------------
 // API Routes
 // -----------------------------------------------------------------------------
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, aiAvailable: Boolean(ai), liveClients: sseClients.size });
+  res.json({ ok: true, aiAvailable: Boolean(ai), liveClients: sseClients.size, ...getPresence() });
 });
 
 const ALLOWED_ARTWORK_HOSTS = [
@@ -355,7 +562,7 @@ app.get('/api/live/stream', (req, res) => {
   });
 });
 
-app.post('/api/live/update', async (req, res) => {
+app.post('/api/live/update', (req, res) => {
   if (!verifyBridgeToken(req)) {
     res.status(401).json({ error: 'Invalid or missing bridge token.' });
     return;
@@ -370,79 +577,49 @@ app.post('/api/live/update', async (req, res) => {
       return;
     }
 
-    const positionMs =
-      typeof body.positionMs === 'number' && Number.isFinite(body.positionMs)
-        ? Math.max(0, body.positionMs)
-        : 0;
-    const isPlaying = typeof body.isPlaying === 'boolean' ? body.isPlaying : true;
-    const source =
-      typeof body.source === 'string' ? body.source.trim().slice(0, 60) : 'Rust Bridge';
-    const album = typeof body.album === 'string' ? body.album.trim().slice(0, 140) : undefined;
-
-    const sameSong =
-      liveState.title.toLowerCase() === title.toLowerCase() &&
-      liveState.artist.toLowerCase() === artist.toLowerCase() &&
-      Boolean(liveState.track);
-
-    if (sameSong) {
-      liveState = {
-        ...liveState,
-        positionMs,
-        isPlaying,
-        source,
-        updatedAt: Date.now(),
-      };
-      broadcastLiveState(liveState);
-      res.json({ ok: true, state: liveState });
-      return;
-    }
-
-    // New song arrived -> fetch best lyrics across multi-API waterfall
-    let track = null;
-    let errorMsg: string | null = null;
-
-    // Check if it matches one of the starter showcase tracks directly
-    const demoMatch = DEMO_TRACKS.find(
-      (d) =>
-        d.title.toLowerCase() === title.toLowerCase() &&
-        (!artist || d.artist.toLowerCase() === artist.toLowerCase())
-    );
-    if (demoMatch) {
-      track = demoMatch;
-    } else {
-      track = await fetchBestSongLyrics({
-        title,
-        artist,
-        album,
-        durationMs:
-          typeof body.durationMs === 'number' && Number.isFinite(body.durationMs)
-            ? body.durationMs
-            : undefined,
-      });
-      if (!track) {
-        errorMsg = `No synced lyrics found for "${title}"${artist ? ` by ${artist}` : ''}.`;
-      }
-    }
-
-    liveState = {
+    const result = handleIncomingLiveTrack({
       title,
-      artist: track?.artist ?? artist,
-      album: track?.album ?? album,
-      positionMs,
-      durationMs: track?.durationMs ?? (typeof body.durationMs === 'number' ? body.durationMs : 180_000),
-      isPlaying,
-      source,
-      updatedAt: Date.now(),
-      track,
-      error: errorMsg,
-    };
+      artist,
+      album: typeof body.album === 'string' ? body.album : undefined,
+      positionMs: typeof body.positionMs === 'number' ? body.positionMs : 0,
+      durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
+      isPlaying: typeof body.isPlaying === 'boolean' ? body.isPlaying : true,
+      source: typeof body.source === 'string' ? body.source : 'Rust Bridge',
+    });
 
-    broadcastLiveState(liveState);
-    res.json({ ok: true, state: liveState });
+    res.status(result.queuedFetch ? 202 : 200).json({
+      ok: true,
+      queued: result.queuedFetch,
+      state: result.immediateState,
+      presence: getPresence(),
+    });
   } catch (err) {
     console.error('Live update error:', err);
     res.status(500).json({ error: 'Failed to process live track update.' });
   }
+});
+
+app.post('/api/live/command', (req, res) => {
+  const body = req.body ?? {};
+  const action = body.action;
+  const allowedActions: LiveBridgeCommandAction[] = [
+    'play',
+    'pause',
+    'toggle',
+    'next',
+    'previous',
+    'seek',
+  ];
+  if (!allowedActions.includes(action)) {
+    res.status(400).json({ error: 'Unsupported playback command.' });
+    return;
+  }
+  const positionMs =
+    typeof body.positionMs === 'number' && Number.isFinite(body.positionMs)
+      ? Math.max(0, Math.min(3_600_000, body.positionMs))
+      : undefined;
+  const delivered = broadcastCommandToBridges(action, positionMs);
+  res.json({ ok: true, delivered });
 });
 
 const sendRustBridgeZip: express.RequestHandler = (_req, res) => {
@@ -483,8 +660,188 @@ async function start(): Promise<void> {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Lyricframe running on http://localhost:${PORT}`);
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    let searchParams = new URLSearchParams();
+    try {
+      const parsed = new URL(req.url ?? '/', `http://${req.headers.host || 'localhost'}`);
+      pathname = parsed.pathname;
+      searchParams = parsed.searchParams;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname !== '/ws/live') {
+      return;
+    }
+
+    const role = searchParams.get('role') === 'bridge' ? 'bridge' : 'browser';
+    if (role === 'bridge') {
+      const authHeader = req.headers.authorization ?? '';
+      const bearer = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
+        : searchParams.get('token') ?? '';
+      if (!verifyTokenValue(bearer)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req, role);
+    });
+  });
+
+  const aliveMap = new WeakMap<WebSocket, boolean>();
+  const ALLOWED_CMDS: LiveBridgeCommandAction[] = [
+    'play',
+    'pause',
+    'toggle',
+    'next',
+    'previous',
+    'seek',
+  ];
+
+  wss.on('connection', (ws: WebSocket, _req: http.IncomingMessage, role: 'browser' | 'bridge') => {
+    aliveMap.set(ws, true);
+    ws.on('pong', () => aliveMap.set(ws, true));
+
+    if (role === 'bridge') {
+      bridgeSockets.add(ws);
+    } else {
+      browserSockets.add(ws);
+    }
+
+    safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence() });
+    broadcastPresence();
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      } catch {
+        safeSendWs(ws, { type: 'error', error: 'Invalid JSON frame.' });
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+      if (type === 'ping') {
+        safeSendWs(ws, { type: 'pong', ts: Date.now() });
+        return;
+      }
+
+      if (type === 'request_sync') {
+        if (role === 'browser') {
+          for (const b of bridgeSockets) safeSendWs(b, { type: 'request_sync', ts: Date.now() });
+        }
+        safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence() });
+        return;
+      }
+
+      if (role === 'bridge' && type === 'track_update') {
+        const title = typeof msg.title === 'string' ? msg.title.trim().slice(0, 160) : '';
+        if (!title) {
+          safeSendWs(ws, { type: 'ack', ok: false, error: 'Missing title' });
+          return;
+        }
+        const artist = typeof msg.artist === 'string' ? msg.artist.trim().slice(0, 160) : '';
+        const res = handleIncomingLiveTrack({
+          title,
+          artist,
+          album: typeof msg.album === 'string' ? msg.album : undefined,
+          positionMs: typeof msg.positionMs === 'number' ? msg.positionMs : 0,
+          durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : undefined,
+          isPlaying: typeof msg.isPlaying === 'boolean' ? msg.isPlaying : true,
+          source: typeof msg.source === 'string' ? msg.source : 'Rust WS Bridge',
+        });
+        safeSendWs(ws, {
+          type: 'ack',
+          ok: true,
+          queued: res.queuedFetch,
+          title,
+          artist,
+        });
+        return;
+      }
+
+      if (role === 'bridge' && type === 'position_sync') {
+        const positionMs =
+          typeof msg.positionMs === 'number' && Number.isFinite(msg.positionMs)
+            ? Math.max(0, Math.min(3_600_000, msg.positionMs))
+            : liveState.positionMs ?? 0;
+        const isPlaying =
+          typeof msg.isPlaying === 'boolean' ? msg.isPlaying : Boolean(liveState.isPlaying);
+        liveState = { ...liveState, positionMs, isPlaying, updatedAt: Date.now() };
+        broadcastPositionDelta(positionMs, isPlaying);
+        return;
+      }
+
+      if (role === 'browser' && type === 'command') {
+        const action = msg.action as LiveBridgeCommandAction;
+        if (!ALLOWED_CMDS.includes(action)) {
+          safeSendWs(ws, { type: 'error', error: 'Unsupported command.' });
+          return;
+        }
+        const positionMs =
+          typeof msg.positionMs === 'number' && Number.isFinite(msg.positionMs)
+            ? Math.max(0, Math.min(3_600_000, msg.positionMs))
+            : undefined;
+        if (action === 'play' || action === 'pause') {
+          liveState = { ...liveState, isPlaying: action === 'play', updatedAt: Date.now() };
+          broadcastPositionDelta(liveState.positionMs ?? 0, Boolean(liveState.isPlaying));
+        } else if (action === 'toggle') {
+          const nextPlay = !liveState.isPlaying;
+          liveState = { ...liveState, isPlaying: nextPlay, updatedAt: Date.now() };
+          broadcastPositionDelta(liveState.positionMs ?? 0, nextPlay);
+        } else if (action === 'seek' && typeof positionMs === 'number') {
+          liveState = { ...liveState, positionMs, updatedAt: Date.now() };
+          broadcastPositionDelta(positionMs, Boolean(liveState.isPlaying));
+        }
+        const delivered = broadcastCommandToBridges(action, positionMs);
+        safeSendWs(ws, { type: 'command_ack', ok: true, action, delivered });
+        return;
+      }
+    });
+
+    ws.on('close', () => {
+      browserSockets.delete(ws);
+      bridgeSockets.delete(ws);
+      broadcastPresence();
+    });
+
+    ws.on('error', () => {
+      browserSockets.delete(ws);
+      bridgeSockets.delete(ws);
+      broadcastPresence();
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const ws of [...browserSockets, ...bridgeSockets]) {
+      if (aliveMap.get(ws) === false) {
+        browserSockets.delete(ws);
+        bridgeSockets.delete(ws);
+        ws.terminate();
+        continue;
+      }
+      aliveMap.set(ws, false);
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }
+  }, 25_000);
+
+  server.on('close', () => clearInterval(heartbeat));
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Lyricframe running on http://localhost:${PORT} (2-way WS at /ws/live)`);
   });
 }
 

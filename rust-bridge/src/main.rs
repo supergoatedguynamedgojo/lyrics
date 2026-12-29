@@ -2,14 +2,20 @@ mod media;
 
 use clap::Parser;
 use media::NowPlaying;
+use serde_json::{json, Value};
+use std::io::ErrorKind;
 use std::thread;
 use std::time::{Duration, Instant};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::HeaderValue;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{connect, Error as WsError, Message};
 
-/// Standalone Rust CLI bridge that sends your currently playing track to Lyricframe /live.
+/// Standalone 2-way Rust WebSocket bridge for Lyricframe /live.
 #[derive(Parser, Debug)]
 #[command(name = "lyricframe-bridge", version, about)]
 struct Cli {
-    /// Base URL of your running Lyricframe app
+    /// Base URL of your running Lyricframe app (use your hosted https:// URL if not running locally)
     #[arg(long, default_value = "http://localhost:3000")]
     url: String,
 
@@ -18,10 +24,10 @@ struct Cli {
     token: Option<String>,
 
     /// Polling interval in milliseconds when watching active media players
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, default_value_t = 1000)]
     interval: u64,
 
-    /// Send a specific song title directly instead of polling the OS media player
+    /// Send a specific song title directly via HTTP and exit
     #[arg(long)]
     track: Option<String>,
 
@@ -41,24 +47,39 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     paused: bool,
 
-    /// Detect and push once, then exit
+    /// Detect and push once via HTTP, then exit
     #[arg(long, default_value_t = false)]
     once: bool,
 }
 
-fn validate_endpoint(base_url: &str) -> Result<String, String> {
+fn validate_base_url(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err("URL must begin with http:// or https://".to_string());
     }
-    Ok(format!("{trimmed}/api/live/update"))
+    Ok(trimmed.to_string())
 }
 
-fn push_track(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, payload: &NowPlaying) -> Result<(), String> {
+fn to_ws_url(base_http_url: &str) -> String {
+    if let Some(rest) = base_http_url.strip_prefix("https://") {
+        format!("wss://{rest}/ws/live?role=bridge")
+    } else if let Some(rest) = base_http_url.strip_prefix("http://") {
+        format!("ws://{rest}/ws/live?role=bridge")
+    } else {
+        format!("{base_http_url}/ws/live?role=bridge")
+    }
+}
+
+fn push_track_http(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    token: Option<&str>,
+    payload: &NowPlaying,
+) -> Result<(), String> {
     let mut req = agent
         .post(endpoint)
         .set("Content-Type", "application/json")
-        .set("User-Agent", "lyricframe-bridge-rust/1.0");
+        .set("User-Agent", "lyricframe-bridge-rust/2.0");
 
     if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -80,18 +101,169 @@ fn push_track(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, payload:
     }
 }
 
+fn set_stream_timeout(stream: &MaybeTlsStream<std::net::TcpStream>, timeout: Option<Duration>) {
+    match stream {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(timeout);
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_read_timeout(timeout);
+        }
+        _ => {}
+    }
+}
+
+fn track_update_json(current: &NowPlaying) -> String {
+    json!({
+        "type": "track_update",
+        "title": current.title,
+        "artist": current.artist,
+        "album": current.album,
+        "positionMs": current.position_ms,
+        "durationMs": current.duration_ms,
+        "isPlaying": current.is_playing,
+        "source": current.source,
+    })
+    .to_string()
+}
+
+fn position_sync_json(current: &NowPlaying) -> String {
+    json!({
+        "type": "position_sync",
+        "positionMs": current.position_ms,
+        "isPlaying": current.is_playing,
+    })
+    .to_string()
+}
+
+fn run_websocket_session(
+    ws_url: &str,
+    token: Option<&str>,
+    poll_every: Duration,
+) -> Result<(), String> {
+    let mut request = ws_url.into_client_request().map_err(|e| e.to_string())?;
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        let hv = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|e| e.to_string())?;
+        request.headers_mut().insert("Authorization", hv);
+    }
+
+    let (mut socket, _resp) = connect(request).map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    set_stream_timeout(socket.get_ref(), Some(Duration::from_millis(120)));
+
+    println!("Connected (2-way WebSocket) -> {ws_url}");
+    let mut last_key = String::new();
+    let mut last_playing = false;
+    let mut last_poll = Instant::now() - poll_every;
+    let mut last_pos_push = Instant::now() - Duration::from_secs(10);
+    let mut last_ping = Instant::now();
+    let mut force_full_sync = true;
+
+    loop {
+        // 1. Drain any incoming real-time commands from the website
+        loop {
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        match val.get("type").and_then(Value::as_str) {
+                            Some("command") => {
+                                let action = val.get("action").and_then(Value::as_str).unwrap_or("");
+                                let pos = val.get("positionMs").and_then(Value::as_u64);
+                                let ok = media::execute_command(action, pos);
+                                println!(
+                                    "[CMD] {action}{} -> {}",
+                                    pos.map(|m| format!(" {m}ms")).unwrap_or_default(),
+                                    if ok { "ok" } else { "ignored" }
+                                );
+                                force_full_sync = true;
+                            }
+                            Some("request_sync") => {
+                                force_full_sync = true;
+                            }
+                            Some("ack") => {
+                                // Instant server acknowledgement received
+                            }
+                            Some("error") => {
+                                eprintln!("Server notice: {val}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Message::Ping(bytes)) => {
+                    let _ = socket.send(Message::Pong(bytes));
+                }
+                Ok(Message::Close(_)) => {
+                    return Err("Connection closed by server".to_string());
+                }
+                Ok(_) => {}
+                Err(WsError::Io(ref err))
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    return Err(format!("WebSocket read error: {err}"));
+                }
+            }
+        }
+
+        // 2. Poll local media player & stream deltas instantaneously
+        if last_poll.elapsed() >= poll_every || force_full_sync {
+            last_poll = Instant::now();
+            if let Some(current) = media::detect_now_playing() {
+                let key = format!("{}|{}", current.title, current.artist);
+                let changed = force_full_sync || key != last_key || current.is_playing != last_playing;
+                force_full_sync = false;
+
+                if changed {
+                    socket
+                        .send(Message::Text(track_update_json(&current)))
+                        .map_err(|e| format!("Send failed: {e}"))?;
+                    println!(
+                        "[{}] {} — {} ({})",
+                        if current.is_playing { "PLAY" } else { "PAUSE" },
+                        current.title,
+                        current.artist,
+                        current.source
+                    );
+                    last_key = key;
+                    last_playing = current.is_playing;
+                    last_pos_push = Instant::now();
+                } else if current.is_playing && last_pos_push.elapsed() >= Duration::from_secs(2) {
+                    socket
+                        .send(Message::Text(position_sync_json(&current)))
+                        .map_err(|e| format!("Position send failed: {e}"))?;
+                    last_pos_push = Instant::now();
+                }
+            } else {
+                force_full_sync = false;
+            }
+        }
+
+        // 3. Keepalive ping every 20s
+        if last_ping.elapsed() >= Duration::from_secs(20) {
+            last_ping = Instant::now();
+            let _ = socket.send(Message::Text(json!({ "type": "ping" }).to_string()));
+        }
+
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
-    let endpoint = match validate_endpoint(&cli.url) {
+    let base_url = match validate_base_url(&cli.url) {
         Ok(url) => url,
         Err(msg) => {
             eprintln!("error: {msg}");
             std::process::exit(1);
         }
     };
+    let http_endpoint = format!("{base_url}/api/live/update");
+    let ws_url = to_ws_url(&base_url);
 
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
         .build();
 
     // Direct manual push mode (--track "...")
@@ -105,7 +277,7 @@ fn main() {
             is_playing: !cli.paused,
             source: "Rust CLI Push".to_string(),
         };
-        match push_track(&agent, &endpoint, cli.token.as_deref(), &payload) {
+        match push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &payload) {
             Ok(()) => {
                 println!(
                     "Pushed: {} {}",
@@ -125,44 +297,37 @@ fn main() {
         return;
     }
 
-    println!("Lyricframe Rust Bridge watching active media player -> {endpoint}");
-    let poll_every = Duration::from_millis(cli.interval.max(400));
-    let mut last_key = String::new();
-    let mut last_state = false;
-    let mut last_sent = Instant::now() - Duration::from_secs(60);
-
-    loop {
+    if cli.once {
         if let Some(current) = media::detect_now_playing() {
-            let key = format!("{}|{}", current.title, current.artist);
-            let changed = key != last_key || current.is_playing != last_state;
-            let heartbeat_due = current.is_playing && last_sent.elapsed() >= Duration::from_secs(4);
-
-            if changed || heartbeat_due {
-                match push_track(&agent, &endpoint, cli.token.as_deref(), &current) {
-                    Ok(()) => {
-                        if changed {
-                            println!(
-                                "[{}] {} — {} ({})",
-                                if current.is_playing { "PLAY" } else { "PAUSE" },
-                                current.title,
-                                current.artist,
-                                current.source
-                            );
-                        }
-                        last_key = key;
-                        last_state = current.is_playing;
-                        last_sent = Instant::now();
-                    }
-                    Err(err) => {
-                        eprintln!("Sync failed: {err}");
-                    }
+            match push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &current) {
+                Ok(()) => println!("[SENT] {} — {}", current.title, current.artist),
+                Err(err) => {
+                    eprintln!("Push failed: {err}");
+                    std::process::exit(1);
                 }
             }
+        } else {
+            println!("No active media player detected.");
         }
+        return;
+    }
 
-        if cli.once {
-            break;
+    println!("Lyricframe Rust 2-Way Bridge starting -> {ws_url}");
+    let poll_every = Duration::from_millis(cli.interval.max(400));
+    let mut backoff_secs = 1u64;
+
+    loop {
+        match run_websocket_session(&ws_url, cli.token.as_deref(), poll_every) {
+            Ok(()) => break,
+            Err(err) => {
+                eprintln!("Socket disconnected ({err}). Reconnecting in {backoff_secs}s...");
+                // Also try a fast HTTP push once if a song is active so nothing is missed
+                if let Some(current) = media::detect_now_playing() {
+                    let _ = push_track_http(&agent, &http_endpoint, cli.token.as_deref(), &current);
+                }
+                thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs * 2).min(10);
+            }
         }
-        thread::sleep(poll_every);
     }
 }

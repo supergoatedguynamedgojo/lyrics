@@ -1,6 +1,6 @@
-# Lyricframe Rust Live Bridge
+# Lyricframe Rust 2-Way Live Bridge
 
-Standalone Rust CLI that reads your currently playing track (Windows SMTC, macOS Spotify / Apple Music, Linux `playerctl`) and streams updates to your Lyricframe `/live` display.
+Standalone Rust CLI that reads your currently playing track (Windows SMTC, macOS Spotify / Apple Music, Linux `playerctl`), connects over a **2-way realtime WebSocket** (`/ws/live?role=bridge`) to Lyricframe `/live`, and executes playback commands sent from the website (`play`, `pause`, `toggle`, `next`, `previous`, `seek`).
 
 ## Cross-compile to Windows (`.exe`) from Linux or macOS
 
@@ -26,22 +26,24 @@ Output:
 
 ## Usage
 
-Watch your active media player automatically:
+> **PowerShell tip:** Always prefix the executable with `.\` in the current folder.
 
-```bash
-./lyricframe-bridge --url https://your-app-url
-```
-
-On Windows:
+Watch your active media player over 2-way WebSocket (Windows PowerShell):
 
 ```powershell
 .\lyricframe-bridge.exe --url https://your-app-url
 ```
 
-Push a single track manually:
+On macOS / Linux:
 
 ```bash
-./lyricframe-bridge --url https://your-app-url --track "Starlight Meridian" --artist "Kaelen North"
+./lyricframe-bridge --url https://your-app-url
+```
+
+Push a single track manually via instant HTTP:
+
+```powershell
+.\lyricframe-bridge.exe --url https://your-app-url --track "Starlight Meridian" --artist "Kaelen North"
 ```
 
 If `LIVE_BRIDGE_TOKEN` is configured on the server, pass `--token YOUR_TOKEN` or set `LIVE_BRIDGE_TOKEN` in your environment.

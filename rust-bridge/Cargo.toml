@@ -1,14 +1,15 @@
 [package]
 name = "lyricframe-bridge"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
-description = "Standalone cross-platform Rust CLI that streams your currently playing song to Lyricframe /live"
+description = "Standalone cross-platform Rust 2-way WebSocket bridge for Lyricframe /live"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-# Uses pure-Rust rustls TLS so Windows cross-compilation needs zero OpenSSL setup
+# Pure-Rust rustls TLS (zero OpenSSL needed for Windows cross-compilation)
+tungstenite = { version = "0.24", default-features = false, features = ["rustls-tls-webpki-roots", "handshake"] }
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 [profile.release]

@@ -305,7 +305,7 @@ export function EffectsDrawer({
         <section className="lf-fx-section space-y-2.5 border-t border-white/8 pt-4">
           <h3 className="text-xs font-medium text-slate-200">Display Options</h3>
           <ToggleRow
-            label="Show previous & next lines"
+            label="Show poster frame corner guides"
             checked={settings.showNeighbors}
             onToggle={() => onChange({ showNeighbors: !settings.showNeighbors })}
           />

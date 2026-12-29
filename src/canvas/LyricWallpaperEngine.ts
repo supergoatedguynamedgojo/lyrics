@@ -10,7 +10,11 @@ import { deriveThemeFromTitle, type CoverTheme } from '../utils/coverPalette';
 import { formatTimeMs } from '../utils/lyricsParser';
 import {
   computeConstellationPath,
+  computeCurvedLensLineLayout,
   computeSquareWordLayout,
+  computeWordLensFocus,
+  type LensFocusState,
+  type LensRibbonWordBox,
   type PosterWordBox,
 } from '../utils/posterLayout';
 import type { AudioMetrics, BeatEngine } from '../audio/beatEngine';
@@ -130,6 +134,17 @@ export class LyricWallpaperEngine {
   private blurredCover: HTMLCanvasElement | null = null;
   private lastCoverKey = '';
 
+  // Smooth motorized Lens rack-focus tracking state
+  private focusX = 640;
+  private focusY = 360;
+  private focusW = 140;
+  private focusH = 68;
+  private focusInitialized = false;
+  private lastFocusWordKey = '';
+  private focusLock = 1;
+  private lensFocusFloat = 0;
+  private lensFocusLineIdx = -99;
+
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const context = canvas.getContext('2d');
@@ -229,13 +244,14 @@ export class LyricWallpaperEngine {
     nowSec: number,
     beat: number,
     wipeIntensity: number,
-    isIntro: boolean
+    isIntro: boolean,
+    isLensMode: boolean,
+    focusState: LensFocusState | null
   ): { frontierX: number; frontierY: number; active: boolean } {
     let frontierX = box.x;
     let frontierY = box.y;
     let active = false;
 
-    const isBoxed = box.role === 'boxed';
     const wordProgress =
       adjustedMs >= box.word.endMs
         ? 1
@@ -246,50 +262,79 @@ export class LyricWallpaperEngine {
     const isWordActive = wordProgress > 0 && wordProgress < 1;
     const isWordSung = wordProgress >= 1;
 
+    // Subtle rotation + live micro-tilt wobble & Z-depth breath (respecting reduced motion)
+    const ribbonBox = isLensMode ? (box as Partial<LensRibbonWordBox>) : null;
+    const wobble = this.reducedMotion ? 0 : Math.sin(nowSec * 1.15 + box.wordIndex * 1.65) * 0.006;
+    const floatY = this.reducedMotion ? 0 : Math.cos(nowSec * 1.35 + box.wordIndex * 2.05) * 1.6 * box.depth;
+    const lensPersp = ribbonBox?.perspectiveScale ?? 1.0;
+    const lensSkewY = ribbonBox?.skewY ?? 0;
+    const lensLiftScale = isLensMode && focusState ? 0.96 + focusState.zLift * 0.08 : 1.0;
+    const pop = isWordActive ? 1 + Math.sin(wordProgress * Math.PI) * 0.045 : 1;
+    const totalScale = pop * lensLiftScale * lensPersp;
+
     ctx.save();
-    ctx.translate(box.centerX, box.centerY);
-    const pop = isWordActive ? 1 + Math.sin(wordProgress * Math.PI) * 0.048 : 1;
-    ctx.scale(box.scaleX * pop, pop);
+    ctx.translate(box.centerX, box.centerY + floatY);
+    if (isLensMode && lensSkewY !== 0) {
+      // 3D yaw-right curved-lens shear (tilts the baseline plane toward the right vanishing point)
+      ctx.transform(1, lensSkewY, 0.06, 1, 0, 0);
+    }
+    ctx.rotate(box.rotationRad + wobble);
+    ctx.scale(box.scaleX * totalScale, totalScale);
     ctx.translate(-box.centerX, -box.centerY);
 
     this.setFont(ctx, family, box.fontSize, box.fontWeight, box.italic, box.letterSpacing);
     ctx.textAlign = 'left';
 
-    // Inverted cover-accent block (matching `Stay` in reference Image 4!)
-    if (isBoxed) {
-      const padX = box.fontSize * 0.16;
-      const padY = box.fontSize * 0.1;
-      const rx = box.x - padX;
-      const ry = box.y - box.fontSize * 0.88 - padY * 0.5;
-      const rw = box.width / Math.max(0.5, box.scaleX) + padX * 2;
-      const rh = box.fontSize * 1.04 + padY;
-
-      drawRoundedRect(ctx, rx, ry, rw, rh, box.fontSize * 0.12);
-      ctx.fillStyle = isWordSung || isWordActive
-        ? this.coverTheme.softHex
-        : isIntro
-          ? this.coverTheme.glowRgba(0.75)
-          : this.coverTheme.glowRgba(0.28);
-      ctx.fill();
-
-      ctx.fillStyle = isWordSung || isWordActive || isIntro ? '#03060E' : 'rgba(248, 250, 252, 0.72)';
-      ctx.fillText(box.text, box.x, box.y);
+    // Subtle chromatic aberration fringe ONLY on strongly blurred upcoming words in Lens mode
+    if (isLensMode && !isIntro && focusState?.state === 'upcoming' && focusState.blurPx >= 2.0) {
+      const caOffset = Math.min(2.6, focusState.blurPx * 0.34);
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = 0.24;
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(box.text, box.x - caOffset, box.y);
+      ctx.fillStyle = this.coverTheme.softHex;
+      ctx.fillText(box.text, box.x + caOffset, box.y);
       ctx.restore();
-
-      if (isWordActive) {
-        return {
-          frontierX: box.x + box.width * wordProgress,
-          frontierY: box.y,
-          active: true,
-        };
-      }
-      return { frontierX, frontierY, active: false };
     }
 
-    // Pass A: Base unsung crisp cool white
+    // Layered oblique 3D extrusion for sculptural floating typography
+    const depthScale = Math.max(0.55, Math.min(1.6, box.fontSize / 64)) * box.depth;
+    const layers = Math.max(3, Math.min(7, Math.round(3 + box.depth * 4)));
+    const stepX = 0.85 * depthScale;
+    const stepY = 1.05 * depthScale;
+    const [cr, cg, cb] = this.coverTheme.rgb;
+
+    // Soft floating drop shadow beneath the extrusion block (skipped on heavily blurred bokeh words for clean optics & 60fps)
+    const isHeavilyBlurred = isLensMode && !isIntro && focusState !== null && focusState.blurPx >= 2.0;
+    if (!isHeavilyBlurred) {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      ctx.shadowBlur = Math.max(6, 14 * depthScale);
+      ctx.shadowOffsetX = stepX * (layers + 1.2);
+      ctx.shadowOffsetY = stepY * (layers + 2.0);
+      ctx.fillStyle = 'rgba(2, 5, 14, 0.65)';
+      ctx.fillText(box.text, box.x, box.y);
+      ctx.restore();
+    }
+
+    // Extrusion slices (back → front) shaded from deep obsidian toward subtle cover-tinted midnight
+    const extrudeAlpha = isIntro ? 0.55 : isWordSung || isWordActive ? 0.9 : 0.42;
+    ctx.save();
+    for (let li = layers; li >= 1; li--) {
+      const t = 1 - li / layers; // 0 = deepest back, 1 = nearest front face
+      const rCol = Math.round(6 + cr * (0.08 + t * 0.14));
+      const gCol = Math.round(10 + cg * (0.08 + t * 0.14));
+      const bCol = Math.round(22 + cb * (0.1 + t * 0.16));
+      ctx.fillStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${extrudeAlpha * (0.62 + t * 0.35)})`;
+      ctx.fillText(box.text, box.x + stepX * li, box.y + stepY * li);
+    }
+    ctx.restore();
+
+    // Pass A: Base unsung crisp cool white face
     ctx.fillStyle = isIntro
-      ? 'rgba(248, 250, 252, 0.78)'
-      : 'rgba(248, 250, 252, 0.24)';
+      ? 'rgba(248, 250, 252, 0.82)'
+      : 'rgba(248, 250, 252, 0.28)';
     ctx.fillText(box.text, box.x, box.y);
 
     // Pass B: Syllable-by-syllable luminous wipe fill
@@ -352,6 +397,13 @@ export class LyricWallpaperEngine {
 
         ctx.fillStyle = grad;
         ctx.fillText(box.text, box.x, box.y);
+
+        // Specular bevel catchlight on front edge of 3D hero/accent glyphs
+        if (box.role === 'hero' || box.role === 'accent') {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+          ctx.lineWidth = 0.85;
+          ctx.strokeText(box.text, box.x, box.y);
+        }
         ctx.restore();
 
         if (progress > 0 && progress < 1) {
@@ -360,6 +412,10 @@ export class LyricWallpaperEngine {
           active = true;
         }
       }
+    } else if (box.role === 'hero' || box.role === 'accent') {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+      ctx.lineWidth = 0.75;
+      ctx.strokeText(box.text, box.x, box.y);
     }
 
     this.clearLetterSpacing(ctx);
@@ -368,7 +424,311 @@ export class LyricWallpaperEngine {
   }
 
   /**
-   * Layouts 1 & 4: Poster Square (Image 1) & Lens Optical Focus (Image 4)
+   * Minimal authentic prime camera-lens optical pass:
+   * fast aperture edge vignette, whisper-soft halation bloom near focus plane,
+   * and delicate corner autofocus L-brackets smoothly tracking the active word.
+   * Zero boxes, zero center circles.
+   */
+  private renderLensOptics(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    dt: number,
+    targetBox: PosterWordBox | null,
+    isIntro: boolean
+  ): void {
+    const tx = targetBox ? targetBox.centerX : w * 0.5;
+    const ty = targetBox ? targetBox.centerY : h * 0.47;
+    const tw = targetBox ? Math.max(46, targetBox.width * 1.06) : 140;
+    const th = targetBox ? Math.max(30, targetBox.fontSize * 0.92) : 64;
+
+    const wordKey = targetBox ? `${targetBox.wordIndex}:${targetBox.text}` : 'intro';
+    if (wordKey !== this.lastFocusWordKey) {
+      this.lastFocusWordKey = wordKey;
+      this.focusLock = 0;
+    }
+    this.focusLock = Math.min(1, this.focusLock + dt * 3.8);
+
+    if (!this.focusInitialized) {
+      this.focusX = tx;
+      this.focusY = ty;
+      this.focusW = tw;
+      this.focusH = th;
+      this.focusInitialized = true;
+    } else {
+      const k = 1 - Math.exp(-dt * 9.5);
+      this.focusX += (tx - this.focusX) * k;
+      this.focusY += (ty - this.focusY) * k;
+      this.focusW += (tw - this.focusW) * k;
+      this.focusH += (th - this.focusH) * k;
+    }
+
+    // 1. Subtle 50mm curved prime aperture edge vignette centered near active focus plane
+    const outerR = Math.hypot(w, h) * 0.65;
+    const innerR = Math.min(w, h) * 0.22;
+    const vig = ctx.createRadialGradient(
+      this.focusX,
+      this.focusY,
+      innerR,
+      w * 0.5,
+      h * 0.5,
+      outerR
+    );
+    vig.addColorStop(0, 'rgba(2, 4, 12, 0)');
+    vig.addColorStop(0.52, 'rgba(2, 4, 12, 0.16)');
+    vig.addColorStop(1, 'rgba(1, 3, 9, 0.68)');
+    ctx.save();
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. Curved glass rim sheen arcs (left & right vertical margins — evokes viewing through a curved lens)
+    ctx.save();
+    const edgePad = Math.max(18, w * 0.032);
+    const arcBow = Math.max(36, w * 0.055);
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 1.4;
+
+    const leftRim = ctx.createLinearGradient(0, h * 0.08, 0, h * 0.92);
+    leftRim.addColorStop(0, 'rgba(255,255,255,0)');
+    leftRim.addColorStop(0.32, 'rgba(148, 210, 255, 0.14)');
+    leftRim.addColorStop(0.55, this.coverTheme.glowRgba(0.16));
+    leftRim.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.strokeStyle = leftRim;
+    ctx.beginPath();
+    ctx.moveTo(edgePad + arcBow, h * 0.08);
+    ctx.quadraticCurveTo(edgePad - arcBow * 0.35, h * 0.5, edgePad + arcBow, h * 0.92);
+    ctx.stroke();
+
+    const rightRim = ctx.createLinearGradient(0, h * 0.08, 0, h * 0.92);
+    rightRim.addColorStop(0, 'rgba(255,255,255,0)');
+    rightRim.addColorStop(0.35, this.coverTheme.glowRgba(0.14));
+    rightRim.addColorStop(0.62, 'rgba(148, 210, 255, 0.11)');
+    rightRim.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.strokeStyle = rightRim;
+    ctx.beginPath();
+    ctx.moveTo(w - edgePad - arcBow, h * 0.08);
+    ctx.quadraticCurveTo(w - edgePad + arcBow * 0.35, h * 0.5, w - edgePad - arcBow, h * 0.92);
+    ctx.stroke();
+
+    // Ultra-soft chromatic cyan outer-rim lens flare along curved right edge
+    ctx.globalCompositeOperation = 'screen';
+    const edgeGlowR = Math.max(120, h * 0.34);
+    const edgeGlow = ctx.createRadialGradient(w - 6, h * 0.48, 0, w - 6, h * 0.48, edgeGlowR);
+    edgeGlow.addColorStop(0, 'rgba(56, 189, 248, 0.055)');
+    edgeGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = edgeGlow;
+    ctx.fillRect(w - edgeGlowR, 0, edgeGlowR, h);
+    ctx.restore();
+
+    // 3. Subtle top/bottom anamorphic depth-of-field edge softening veil
+    const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.16);
+    topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.46)');
+    topVeil.addColorStop(1, 'rgba(2, 4, 10, 0)');
+    ctx.fillStyle = topVeil;
+    ctx.fillRect(0, 0, w, h * 0.16);
+
+    const botVeil = ctx.createLinearGradient(0, h * 0.84, 0, h);
+    botVeil.addColorStop(0, 'rgba(2, 4, 10, 0)');
+    botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.52)');
+    ctx.fillStyle = botVeil;
+    ctx.fillRect(0, h * 0.84, w, h);
+
+    // 4. Whisper-soft coated glass halation bloom at focal point
+    ctx.globalCompositeOperation = 'lighter';
+    const halR = Math.max(120, Math.min(w, h) * 0.24);
+    const hal = ctx.createRadialGradient(this.focusX, this.focusY, 0, this.focusX, this.focusY, halR);
+    hal.addColorStop(0, this.coverTheme.glowRgba(0.068));
+    hal.addColorStop(0.5, 'rgba(148, 197, 255, 0.025)');
+    hal.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = hal;
+    ctx.beginPath();
+    ctx.arc(this.focusX, this.focusY, halR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5. Delicate 4-corner autofocus L-brackets smoothly tracking the active word (never a box)
+    if (!isIntro && targetBox) {
+      ctx.globalCompositeOperation = 'source-over';
+      const easeLock = 1 - Math.pow(1 - this.focusLock, 3);
+      const breath = (1 - easeLock) * 6;
+      const padX = 16 + breath;
+      const padY = 10 + breath * 0.7;
+      const left = this.focusX - this.focusW * 0.5 - padX;
+      const right = this.focusX + this.focusW * 0.5 + padX;
+      const top = this.focusY - this.focusH * 0.5 - padY;
+      const bottom = this.focusY + this.focusH * 0.5 + padY;
+      const tick = 10;
+
+      ctx.strokeStyle = this.coverTheme.softHex;
+      ctx.globalAlpha = 0.24 + (1 - easeLock) * 0.36;
+      ctx.lineWidth = 1.25;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      // Top-left
+      ctx.moveTo(left, top + tick);
+      ctx.lineTo(left, top);
+      ctx.lineTo(left + tick, top);
+      // Top-right
+      ctx.moveTo(right - tick, top);
+      ctx.lineTo(right, top);
+      ctx.lineTo(right, top + tick);
+      // Bottom-right
+      ctx.moveTo(right, bottom - tick);
+      ctx.lineTo(right, bottom);
+      ctx.lineTo(right - tick, bottom);
+      // Bottom-left
+      ctx.moveTo(left + tick, bottom);
+      ctx.lineTo(left, bottom);
+      ctx.lineTo(left, bottom - tick);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Layout 4 (Lens): Single horizontal line tilted in 3D right, viewed through a curved optical lens.
+   * Words already played stay clearer on the left; upcoming words recede right & blur softly.
+   */
+  private renderCurvedLensLine(
+    ctx: CanvasRenderingContext2D,
+    track: SongTrack,
+    line: LyricLine,
+    activeIndex: number,
+    adjustedMs: number,
+    nowSec: number,
+    dt: number,
+    audio: AudioMetrics,
+    settings: VisualSettings,
+    family: string,
+    w: number,
+    h: number
+  ): {
+    hasFrontier: boolean;
+    fx: number;
+    fy: number;
+    lh: number;
+    activeWordBox: PosterWordBox | null;
+    isIntro: boolean;
+  } {
+    const isIntro = activeIndex === -1;
+
+    let activeWordIdx = 0;
+    if (!isIntro) {
+      const hit = line.words.findIndex((wd) => adjustedMs >= wd.startMs && adjustedMs <= wd.endMs);
+      if (hit >= 0) {
+        activeWordIdx = hit;
+      } else {
+        const past = line.words.filter((wd) => adjustedMs > wd.endMs).length;
+        activeWordIdx = Math.max(0, Math.min(line.words.length - 1, past - 1));
+      }
+    }
+
+    // Smooth motorized glide along the single horizontal line
+    if (activeIndex !== this.lensFocusLineIdx) {
+      this.lensFocusLineIdx = activeIndex;
+      this.lensFocusFloat = activeWordIdx;
+    } else {
+      const k = 1 - Math.exp(-dt * (this.reducedMotion ? 24 : 7.5));
+      this.lensFocusFloat += (activeWordIdx - this.lensFocusFloat) * k;
+    }
+
+    const layout = computeCurvedLensLineLayout(
+      line,
+      w,
+      h,
+      this.lensFocusFloat,
+      settings.manualWordScale,
+      (text, fontSize, weight, italic, letterSpacing) => {
+        this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
+        const m = ctx.measureText(text).width;
+        this.clearLetterSpacing(ctx);
+        return m;
+      }
+    );
+
+    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * (line.isPeak ? 0.022 : 0.01));
+    ctx.save();
+    ctx.translate(layout.focusAnchorX, layout.focusAnchorY);
+    ctx.scale(beatScale, beatScale);
+    ctx.translate(-layout.focusAnchorX, -layout.focusAnchorY);
+
+    // Subtle eyebrow whisper above the curved lens focal point
+    const eyebrowText = isIntro
+      ? `${track.title} · ${track.artist}`
+      : line.isPeak && line.sectionLabel
+        ? line.sectionLabel
+        : '';
+    if (eyebrowText) {
+      ctx.save();
+      ctx.font = '600 12px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = this.coverTheme.softHex;
+      ctx.globalAlpha = 0.8;
+      ctx.fillText(eyebrowText, layout.focusAnchorX, layout.focusAnchorY - Math.max(76, h * 0.14));
+      ctx.restore();
+    }
+
+    let hasFrontier = false;
+    let fx = layout.focusAnchorX;
+    let fy = layout.focusAnchorY;
+    let lh = 72;
+    let activeWordBox: PosterWordBox | null = null;
+
+    // Draw back-to-front (far right upcoming first, active focus last so it sits crisp on top!)
+    const sorted = [...layout.words].sort((a, b) => {
+      const aDist = Math.abs(a.wordIndex - activeWordIdx);
+      const bDist = Math.abs(b.wordIndex - activeWordIdx);
+      return bDist - aDist;
+    });
+
+    for (const box of sorted) {
+      // Skip words completely off the curved glass edges
+      if (box.centerX < -box.width - 120 || box.centerX > w + box.width + 160) continue;
+
+      const focus = computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro);
+      if (box.wordIndex === activeWordIdx) {
+        activeWordBox = box;
+      }
+
+      ctx.save();
+      if (!isIntro && focus.state !== 'active') {
+        if (this.supportsFilter && focus.blurPx > 0.1) {
+          ctx.filter = `blur(${focus.blurPx.toFixed(2)}px)`;
+        }
+        ctx.globalAlpha = focus.opacity;
+      }
+
+      const res = this.drawWipedWordContent(
+        ctx,
+        settings.mode,
+        box,
+        family,
+        adjustedMs,
+        nowSec,
+        audio.beat,
+        settings.wipeIntensity,
+        isIntro,
+        true,
+        focus
+      );
+      if (res.active) {
+        hasFrontier = true;
+        fx = res.frontierX;
+        fy = res.frontierY;
+        lh = box.fontSize * box.perspectiveScale;
+      }
+      if (this.supportsFilter) {
+        ctx.filter = 'none';
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+    return { hasFrontier, fx, fy, lh, activeWordBox, isIntro };
+  }
+
+  /**
+   * Layout 1 (Poster): Multi-line square poster with subtle rotation & 3D extrusion
    */
   private renderSquarePoster(
     ctx: CanvasRenderingContext2D,
@@ -383,18 +743,26 @@ export class LyricWallpaperEngine {
     w: number,
     h: number,
     isLensMode: boolean
-  ): { hasFrontier: boolean; fx: number; fy: number; lh: number } {
+  ): {
+    hasFrontier: boolean;
+    fx: number;
+    fy: number;
+    lh: number;
+    activeWordBox: PosterWordBox | null;
+    isIntro: boolean;
+  } {
     const isIntro = activeIndex === -1;
     const centerX = w * 0.5;
     const centerY = h * 0.47;
     const boxSize = Math.max(260, Math.min(w * 0.64, h * 0.56, 560));
 
+    // Always pass allowBoxed = false so Lens and Poster render pure 3D floating typography with zero boxes
     const layout = computeSquareWordLayout(
       line,
       centerX,
       centerY,
       boxSize,
-      isLensMode,
+      false,
       settings.manualWordScale,
       (text, fontSize, weight, italic, letterSpacing) => {
         this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
@@ -404,20 +772,19 @@ export class LyricWallpaperEngine {
       }
     );
 
-    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * (line.isPeak ? 0.028 : 0.014));
+    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * (line.isPeak ? 0.026 : 0.013));
     ctx.save();
     ctx.translate(centerX, centerY);
     ctx.scale(beatScale, beatScale);
     ctx.translate(-centerX, -centerY);
 
-    // Subtle square poster guide corners on intro / peak (ultra-minimal Swiss gallery feel)
-    if (settings.showNeighbors && (line.isPeak || isIntro)) {
+    // Subtle square poster guide corners on Poster mode only (keeps Lens viewfinder clean)
+    if (!isLensMode && settings.showNeighbors && (line.isPeak || isIntro)) {
       const b = layout.bounds;
       const tick = 14;
       ctx.save();
       ctx.strokeStyle = this.coverTheme.glowRgba(0.28);
       ctx.lineWidth = 1;
-      // Top-left & bottom-right hairline brackets
       ctx.beginPath();
       ctx.moveTo(b.x, b.y + tick);
       ctx.lineTo(b.x, b.y);
@@ -445,7 +812,7 @@ export class LyricWallpaperEngine {
       ctx.restore();
     }
 
-    // Determine currently active word index for Lens optical blur focus
+    // Determine currently active word index for Lens optical focus rack
     let activeWordIdx = 0;
     if (!isIntro) {
       const hit = line.words.findIndex((wd) => adjustedMs >= wd.startMs && adjustedMs <= wd.endMs);
@@ -461,18 +828,20 @@ export class LyricWallpaperEngine {
     let fx = centerX;
     let fy = centerY;
     let lh = 64;
+    let activeWordBox: PosterWordBox | null = null;
 
     for (const box of layout.words) {
-      const dist = Math.abs(box.wordIndex - activeWordIdx);
-      const shouldBlur = isLensMode && !isIntro && dist > 0;
+      const focus = isLensMode ? computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro) : null;
+      if (box.wordIndex === activeWordIdx) {
+        activeWordBox = box;
+      }
 
       ctx.save();
-      if (shouldBlur) {
-        const blurPx = Math.min(6, 1.8 + dist * 1.4);
-        if (this.supportsFilter) {
-          ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+      if (isLensMode && focus && !isIntro && focus.state !== 'active') {
+        if (this.supportsFilter && focus.blurPx > 0.1) {
+          ctx.filter = `blur(${focus.blurPx.toFixed(2)}px)`;
         }
-        ctx.globalAlpha = Math.max(0.28, 0.72 - dist * 0.16);
+        ctx.globalAlpha = focus.opacity;
       }
 
       const res = this.drawWipedWordContent(
@@ -484,7 +853,9 @@ export class LyricWallpaperEngine {
         nowSec,
         audio.beat,
         settings.wipeIntensity,
-        isIntro
+        isIntro,
+        isLensMode,
+        focus
       );
       if (res.active) {
         hasFrontier = true;
@@ -492,22 +863,14 @@ export class LyricWallpaperEngine {
         fy = res.frontierY;
         lh = box.fontSize;
       }
-      ctx.restore();
-    }
-
-    // Subtle next-line whisper right below the square frame
-    if (settings.showNeighbors && activeIndex + 1 < track.lines.length) {
-      const nextLine = track.lines[activeIndex + 1];
-      ctx.save();
-      ctx.font = `500 ${Math.max(14, Math.min(20, w * 0.016))}px ${family}`;
-      ctx.textAlign = 'center';
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.28)';
-      ctx.fillText(nextLine.text, centerX, Math.min(h - 134, layout.bounds.y + layout.bounds.size + 32), w * 0.7);
+      if (this.supportsFilter) {
+        ctx.filter = 'none';
+      }
       ctx.restore();
     }
 
     ctx.restore();
-    return { hasFrontier, fx, fy, lh };
+    return { hasFrontier, fx, fy, lh, activeWordBox, isIntro };
   }
 
   /**
@@ -626,13 +989,21 @@ export class LyricWallpaperEngine {
       const y = anchorY + dist * rowStep;
       const absD = Math.abs(dist);
       const isCurrent = i === targetIdx;
-      const alpha = isCurrent ? 1 : Math.max(0.08, 0.56 - absD * 0.13);
+      const isPast = i < targetIdx;
+      // Asymmetric optical depth: already-played lines stay crisper & brighter than upcoming lines
+      const alpha = isCurrent
+        ? 1
+        : isPast
+          ? Math.max(0.32, 0.72 - absD * 0.1)
+          : Math.max(0.12, 0.44 - absD * 0.1);
       const fSize = isCurrent ? activeFont : activeFont * Math.max(0.84, 0.94 - absD * 0.02);
 
       ctx.save();
       if (this.supportsFilter && !isCurrent) {
-        const blurPx = Math.min(4.5, absD * 1.15);
-        ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+        const blurPx = isPast
+          ? Math.min(1.5, 0.3 + absD * 0.26)
+          : Math.min(5.2, 2.0 + absD * 1.15);
+        ctx.filter = `blur(${blurPx.toFixed(2)}px)`;
       }
       ctx.globalAlpha = alpha;
       ctx.textAlign = 'left';
@@ -644,7 +1015,7 @@ export class LyricWallpaperEngine {
         false,
         -fSize * 0.025
       );
-      ctx.fillStyle = isCurrent ? '#FFFFFF' : 'rgba(226, 232, 240, 0.88)';
+      ctx.fillStyle = isCurrent ? '#FFFFFF' : 'rgba(226, 232, 240, 0.9)';
       ctx.fillText(line.text, listX, y, maxListW);
 
       // Subtle luminous accent underline on active line
@@ -659,6 +1030,9 @@ export class LyricWallpaperEngine {
         ctx.fillRect(listX, y + 10, tw * lPct, 2);
       }
 
+      if (this.supportsFilter) {
+        ctx.filter = 'none';
+      }
       this.clearLetterSpacing(ctx);
       ctx.restore();
     }
@@ -735,14 +1109,18 @@ export class LyricWallpaperEngine {
         false,
         -node.fontSize * 0.03
       );
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetX = 1.5;
+      ctx.shadowOffsetY = 2;
       if (isActive) {
         ctx.fillStyle = this.coverTheme.softHex;
         ctx.globalAlpha = 1;
       } else if (isLit || isIntro) {
         ctx.fillStyle = '#FFFFFF';
-        ctx.globalAlpha = isIntro ? 0.72 : 0.92;
+        ctx.globalAlpha = isIntro ? 0.76 : 0.94;
       } else {
-        ctx.fillStyle = 'rgba(226, 232, 240, 0.34)';
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.36)';
         ctx.globalAlpha = 1;
       }
       ctx.fillText(node.text, node.labelX, node.labelY);
@@ -752,7 +1130,7 @@ export class LyricWallpaperEngine {
   }
 
   public renderFrame(
-    track: SongTrack,
+    track: SongTrack | null,
     currentMs: number,
     isPlaying: boolean,
     settings: VisualSettings,
@@ -784,13 +1162,13 @@ export class LyricWallpaperEngine {
       this.lastCoverKey = wantKey;
     }
 
-    const bpm = settings.bpmOverride ?? track.mood.bpm ?? 108;
+    const bpm = settings.bpmOverride ?? track?.mood.bpm ?? 98;
     const audio = beatEngine.sample(
       nowSec,
       dt,
       bpm,
       isPlaying,
-      track.mood.energy,
+      track?.mood.energy ?? 0.48,
       settings.reactiveStrength
     );
 
@@ -852,64 +1230,87 @@ export class LyricWallpaperEngine {
       settings.showAlbumBackdrop
     );
 
-    // 2. Active lyric timing
-    const adjustedMs = currentMs - settings.audioOffsetMs;
-    const { activeIndex } = findActiveLineState(track.lines, adjustedMs);
-    const activeLine = activeIndex >= 0 ? track.lines[activeIndex] : track.lines[0];
+    // 2. Active lyric timing (when a track is loaded)
+    let frontier = { hasFrontier: false, fx: w * 0.5, fy: h * 0.5, lh: 60 };
+    if (track) {
+      const adjustedMs = currentMs - settings.audioOffsetMs;
+      const { activeIndex } = findActiveLineState(track.lines, adjustedMs);
+      const activeLine = activeIndex >= 0 ? track.lines[activeIndex] : track.lines[0];
 
-    if (activeIndex !== this.lastLineIndex) {
-      this.lastLineIndex = activeIndex;
-      for (const p of this.particles) {
-        if (p.kind === 'flame' || p.kind === 'droplet' || p.kind === 'starburst') {
-          p.life = Math.max(p.life, p.maxLife * 0.72);
+      if (activeIndex !== this.lastLineIndex) {
+        this.lastLineIndex = activeIndex;
+        for (const p of this.particles) {
+          if (p.kind === 'flame' || p.kind === 'droplet' || p.kind === 'starburst') {
+            p.life = Math.max(p.life, p.maxLife * 0.72);
+          }
         }
       }
-    }
 
-    const family = getFontFamily(settings.fontStyle);
+      const family = getFontFamily(settings.fontStyle);
 
-    // 3. Render Selected Signature Layout
-    let frontier = { hasFrontier: false, fx: w * 0.5, fy: h * 0.5, lh: 60 };
-    if (activeLine) {
-      if (settings.layout === 'aura') {
-        this.renderAuraSplit(
-          ctx,
-          track,
-          activeIndex,
-          adjustedMs,
-          audio,
-          dt,
-          family,
-          w,
-          h
-        );
-      } else if (settings.layout === 'stars') {
-        this.renderConstellationWords(
-          ctx,
-          activeLine,
-          activeIndex,
-          adjustedMs,
-          family,
-          w,
-          h,
-          settings.manualWordScale
-        );
-      } else {
-        frontier = this.renderSquarePoster(
-          ctx,
-          track,
-          activeLine,
-          activeIndex,
-          adjustedMs,
-          nowSec,
-          audio,
-          settings,
-          family,
-          w,
-          h,
-          settings.layout === 'lens'
-        );
+      // 3. Render Selected Signature Layout
+      if (activeLine) {
+        if (settings.layout === 'aura') {
+          this.renderAuraSplit(
+            ctx,
+            track,
+            activeIndex,
+            adjustedMs,
+            audio,
+            dt,
+            family,
+            w,
+            h
+          );
+        } else if (settings.layout === 'stars') {
+          this.renderConstellationWords(
+            ctx,
+            activeLine,
+            activeIndex,
+            adjustedMs,
+            family,
+            w,
+            h,
+            settings.manualWordScale
+          );
+        } else if (settings.layout === 'lens') {
+          const res = this.renderCurvedLensLine(
+            ctx,
+            track,
+            activeLine,
+            activeIndex,
+            adjustedMs,
+            nowSec,
+            dt,
+            audio,
+            settings,
+            family,
+            w,
+            h
+          );
+          frontier = { hasFrontier: res.hasFrontier, fx: res.fx, fy: res.fy, lh: res.lh };
+          this.renderLensOptics(ctx, w, h, dt, res.activeWordBox, res.isIntro);
+        } else {
+          const res = this.renderSquarePoster(
+            ctx,
+            track,
+            activeLine,
+            activeIndex,
+            adjustedMs,
+            nowSec,
+            audio,
+            settings,
+            family,
+            w,
+            h,
+            false
+          );
+          frontier = { hasFrontier: res.hasFrontier, fx: res.fx, fy: res.fy, lh: res.lh };
+        }
       }
+    } else if (settings.layout === 'lens') {
+      // Keep the subtle curved glass vignette active during Live Bridge standby
+      this.renderLensOptics(ctx, w, h, dt, null, true);
     }
 
     // 4. Restrained atmospheric frontier particles (trailing off sung syllables)

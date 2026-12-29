@@ -3,12 +3,14 @@ import type { LyricLayout, SongTrack, VisualMode } from '../types/lyrics';
 import { formatTimeMs } from '../utils/lyricsParser';
 
 interface PlaybackDockProps {
-  track: SongTrack;
+  track: SongTrack | null;
   currentMs: number;
   isPlaying: boolean;
   activeMode: VisualMode;
   activeLayout: LyricLayout;
   bpm: number;
+  isLiveMode?: boolean;
+  bridgeConnected?: boolean;
   onTogglePlay: () => void;
   onSeek: (ms: number) => void;
   onPrevTrack: () => void;
@@ -23,7 +25,7 @@ const LAYOUT_OPTIONS: { id: LyricLayout; label: string; desc: string; icon: Reac
   { id: 'square', label: 'Poster', desc: 'Multi-line word square', icon: <Square size={12} /> },
   { id: 'aura', label: 'Aura', desc: 'Cover & scrolling lyrics', icon: <Columns2 size={12} /> },
   { id: 'stars', label: 'Stars', desc: 'Words as constellations', icon: <Sparkles size={12} /> },
-  { id: 'lens', label: 'Lens', desc: 'Focus blur & highlight box', icon: <Focus size={12} /> },
+  { id: 'lens', label: 'Lens', desc: 'Curved 3D single-line lens', icon: <Focus size={12} /> },
 ];
 
 export function PlaybackDock({
@@ -32,6 +34,8 @@ export function PlaybackDock({
   isPlaying,
   activeLayout,
   bpm,
+  isLiveMode = false,
+  bridgeConnected = false,
   onTogglePlay,
   onSeek,
   onPrevTrack,
@@ -40,11 +44,14 @@ export function PlaybackDock({
   onSelectLayout,
   onOpenLyrics,
 }: PlaybackDockProps) {
-  const safeDur = Math.max(1000, track.durationMs);
-  const progressPct = Math.min(100, Math.max(0, (currentMs / safeDur) * 100));
+  const safeDur = Math.max(1000, track?.durationMs ?? 1000);
+  const progressPct = track ? Math.min(100, Math.max(0, (currentMs / safeDur) * 100)) : 0;
 
-  const syncText =
-    track.syncTier === 'syllable'
+  const syncText = !track
+    ? isLiveMode && bridgeConnected
+      ? 'Bridge Online'
+      : 'Standby'
+    : track.syncTier === 'syllable'
       ? 'Syllable Sync'
       : track.syncTier === 'word'
         ? 'Word Sync'
@@ -53,6 +60,7 @@ export function PlaybackDock({
           : 'Timed Estimate';
 
   const handleScrub = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!track) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
     onSeek(pct * safeDur);
@@ -64,25 +72,26 @@ export function PlaybackDock({
         {/* Peak-aware timeline scrubber */}
         <div className="flex items-center gap-3 mb-2">
           <span className="text-[11px] font-mono tabular-nums text-slate-400 w-9 shrink-0">
-            {formatTimeMs(currentMs)}
+            {track ? formatTimeMs(currentMs) : '--:--'}
           </span>
           <div
             role="slider"
-            tabIndex={0}
+            tabIndex={track ? 0 : -1}
             aria-label="Song playback position"
             aria-valuemin={0}
-            aria-valuemax={Math.round(safeDur / 1000)}
-            aria-valuenow={Math.round(currentMs / 1000)}
+            aria-valuemax={track ? Math.round(safeDur / 1000) : 0}
+            aria-valuenow={track ? Math.round(currentMs / 1000) : 0}
             onClick={handleScrub}
             onKeyDown={(e) => {
+              if (!track) return;
               if (e.key === 'ArrowRight') onSeek(Math.min(safeDur, currentMs + 4000));
               if (e.key === 'ArrowLeft') onSeek(Math.max(0, currentMs - 4000));
             }}
-            className="relative flex-1 h-4 flex items-center cursor-pointer group"
+            className={`relative flex-1 h-4 flex items-center group ${track ? 'cursor-pointer' : 'cursor-default opacity-45'}`}
           >
             <div className="relative w-full h-[3px] rounded-full bg-white/14 overflow-visible">
               {/* Highlighted best-song-part markers */}
-              {track.highlights.map((hl) => {
+              {track?.highlights.map((hl) => {
                 const left = (hl.startMs / safeDur) * 100;
                 const width = Math.max(2, ((hl.endMs - hl.startMs) / safeDur) * 100);
                 return (
@@ -106,14 +115,16 @@ export function PlaybackDock({
                 className="absolute top-0 bottom-0 left-0 bg-white rounded-full"
               />
               {/* Playhead */}
-              <div
-                style={{ left: `${progressPct}%` }}
-                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white shadow transition-transform group-hover:scale-125"
-              />
+              {track && (
+                <div
+                  style={{ left: `${progressPct}%` }}
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white shadow transition-transform group-hover:scale-125"
+                />
+              )}
             </div>
           </div>
           <span className="text-[11px] font-mono tabular-nums text-slate-400 w-9 text-right shrink-0">
-            {formatTimeMs(safeDur)}
+            {track ? formatTimeMs(safeDur) : '--:--'}
           </span>
         </div>
 
@@ -122,11 +133,12 @@ export function PlaybackDock({
           {/* Left: Track identity + clean unboxed metadata */}
           <button
             type="button"
+            disabled={!track}
             onClick={onOpenLyrics}
-            className="flex items-center gap-3 min-w-0 max-w-[260px] md:max-w-[320px] text-left group"
+            className="flex items-center gap-3 min-w-0 max-w-[260px] md:max-w-[320px] text-left group disabled:opacity-75 disabled:cursor-default"
           >
             <div className="w-9 h-9 rounded-lg overflow-hidden shrink-0 bg-white/8 border border-white/12 flex items-center justify-center">
-              {track.artworkUrl ? (
+              {track?.artworkUrl ? (
                 <img
                   src={track.artworkUrl}
                   alt={track.title}
@@ -139,14 +151,18 @@ export function PlaybackDock({
             </div>
             <div className="min-w-0">
               <div className="text-sm font-semibold text-white truncate transition-colors">
-                {track.title}
+                {track ? track.title : 'Waiting for live track'}
               </div>
               <div className="text-[11px] text-slate-400 truncate flex items-center gap-1.5">
-                <span className="truncate">{track.artist}</span>
+                <span className="truncate">{track ? track.artist : 'Send a song via bridge'}</span>
                 <span aria-hidden="true">·</span>
                 <span className="shrink-0" style={{ color: 'var(--lf-accent)' }}>{syncText}</span>
-                <span aria-hidden="true" className="hidden lg:inline">·</span>
-                <span className="hidden lg:inline font-mono tabular-nums shrink-0">{bpm} BPM</span>
+                {track && (
+                  <>
+                    <span aria-hidden="true" className="hidden lg:inline">·</span>
+                    <span className="hidden lg:inline font-mono tabular-nums shrink-0">{bpm} BPM</span>
+                  </>
+                )}
               </div>
             </div>
           </button>
@@ -155,29 +171,32 @@ export function PlaybackDock({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              disabled={!track && !bridgeConnected}
               onClick={onPrevTrack}
-              aria-label="Previous showcase track"
-              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+              aria-label={isLiveMode ? 'Previous track on connected player' : 'Previous showcase track'}
+              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-35"
             >
               <SkipBack size={15} />
             </button>
             <button
               type="button"
+              disabled={!track && !bridgeConnected}
               onClick={onTogglePlay}
               aria-label={isPlaying ? 'Pause lyrics' : 'Play lyrics'}
-              className="w-9 h-9 rounded-full bg-white text-[#040814] hover:scale-105 active:scale-95 flex items-center justify-center transition-transform"
+              className="w-9 h-9 rounded-full bg-white text-[#040814] hover:scale-105 active:scale-95 flex items-center justify-center transition-transform disabled:opacity-40 disabled:hover:scale-100"
             >
-              {isPlaying ? <Pause size={16} /> : <Play size={16} className="ml-0.5" />}
+              {isPlaying && track ? <Pause size={16} /> : <Play size={16} className="ml-0.5" />}
             </button>
             <button
               type="button"
+              disabled={!track && !bridgeConnected}
               onClick={onNextTrack}
-              aria-label="Next showcase track"
-              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+              aria-label={isLiveMode ? 'Next track on connected player' : 'Next showcase track'}
+              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-35"
             >
               <SkipForward size={15} />
             </button>
-            {track.highlights.length > 0 && (
+            {track && track.highlights.length > 0 && (
               <button
                 type="button"
                 onClick={onJumpPeak}

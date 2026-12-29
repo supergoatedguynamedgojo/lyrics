@@ -18,7 +18,9 @@ import { harmonizeCoverRgb, deriveThemeFromTitle } from './coverPalette';
 import {
   assignWordRoles,
   computeConstellationPath,
+  computeCurvedLensLineLayout,
   computeSquareWordLayout,
+  computeWordLensFocus,
   partitionWordsIntoRows,
 } from './posterLayout';
 
@@ -156,7 +158,7 @@ test('harmonizeCoverRgb clamps extreme luminance and keeps vibrant dark-friendly
   assert.match(derived.glowRgba(0.5), /^rgba\(\d+, \d+, \d+, 0\.500\)$/);
 });
 
-test('computeSquareWordLayout keeps words in reading order inside one square with varied sizes', () => {
+test('computeSquareWordLayout keeps words in reading order inside one square with varied sizes, rotation, 3D depth, and no boxed role', () => {
   const parsed = parseLrcLyrics('[00:01.00]Embers fall across the open floor', 10_000);
   assert.ok(parsed);
   const line = parsed.lines[0];
@@ -165,9 +167,9 @@ test('computeSquareWordLayout keeps words in reading order inside one square wit
   assert.deepEqual(flatText, line.words.map((w) => w.text));
   assert.ok(rows.length >= 2 && rows.length <= 4);
 
-  const roles = assignWordRoles(line.words, true);
+  const roles = assignWordRoles(line.words, false);
   assert.ok(roles.includes('hero'));
-  assert.ok(roles.includes('boxed'));
+  assert.ok(!roles.includes('boxed'), 'Lens/Poster should not assign boxed rectangle highlight');
 
   const box = 480;
   const layout = computeSquareWordLayout(
@@ -175,7 +177,7 @@ test('computeSquareWordLayout keeps words in reading order inside one square wit
     720,
     450,
     box,
-    true,
+    false,
     1,
     (text, fontSize) => text.length * fontSize * 0.56
   );
@@ -183,8 +185,57 @@ test('computeSquareWordLayout keeps words in reading order inside one square wit
   assert.equal(layout.words.length, line.words.length);
   const sizes = layout.words.map((w) => w.fontSize);
   assert.ok(Math.max(...sizes) > Math.min(...sizes) * 1.25, 'Expected clear height variation between hero & small words');
+  assert.ok(layout.words.some((w) => Math.abs(w.rotationRad) > 0.005), 'Expected subtle rotation on some words');
   for (const w of layout.words) {
     assert.ok(w.x >= layout.bounds.x - 16 && w.x + w.width <= layout.bounds.x + layout.bounds.size + 16);
+    assert.ok(Math.abs(w.rotationRad) <= 0.08, `Rotation too steep: ${w.rotationRad}`);
+    assert.ok(w.depth > 0.3 && w.depth <= 1.0, `Expected positive 3D depth: ${w.depth}`);
+  }
+});
+
+test('computeWordLensFocus blurs upcoming words more strongly than played words', () => {
+  const active = computeWordLensFocus(2, 2, false);
+  const past = computeWordLensFocus(1, 2, false);
+  const upcoming = computeWordLensFocus(3, 2, false);
+  const farUpcoming = computeWordLensFocus(5, 2, false);
+
+  assert.equal(active.blurPx, 0);
+  assert.equal(active.opacity, 1);
+  assert.equal(active.zLift, 1);
+
+  assert.equal(past.state, 'past');
+  assert.equal(upcoming.state, 'upcoming');
+  assert.ok(past.blurPx < upcoming.blurPx, `Expected past blur (${past.blurPx}) < upcoming blur (${upcoming.blurPx})`);
+  assert.ok(past.opacity > upcoming.opacity, `Expected past opacity (${past.opacity}) > upcoming opacity (${upcoming.opacity})`);
+  assert.ok(farUpcoming.blurPx >= upcoming.blurPx);
+});
+
+test('computeCurvedLensLineLayout keeps words on one horizontal line tilted in 3D right', () => {
+  const parsed = parseLrcLyrics('[00:01.00]Stay right here inside the glow', 10_000);
+  assert.ok(parsed);
+  const res = computeCurvedLensLineLayout(
+    parsed.lines[0],
+    1440,
+    900,
+    1,
+    1,
+    (text, fontSize) => text.length * fontSize * 0.56
+  );
+
+  assert.equal(res.words.length, parsed.lines[0].words.length);
+  for (let i = 0; i < res.words.length; i++) {
+    assert.equal(res.words[i].row, 0, 'Expected all Lens words on one single line');
+    assert.ok(res.words[i].skewY < 0, `Expected 3D tilt-right skewY < 0, got ${res.words[i].skewY}`);
+    if (i > 0) {
+      assert.ok(
+        res.words[i].centerX > res.words[i - 1].centerX,
+        'Expected left-to-right horizontal order'
+      );
+      assert.ok(
+        res.words[i].perspectiveScale <= res.words[i - 1].perspectiveScale + 0.001,
+        'Expected upcoming words receding right to shrink in 3D perspective'
+      );
+    }
   }
 });
 

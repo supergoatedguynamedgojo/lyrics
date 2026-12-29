@@ -148,3 +148,128 @@ fn parse_pipe_record(line: &str) -> Option<NowPlaying> {
         is_playing: parts[6].trim().eq_ignore_ascii_case("playing"),
     })
 }
+
+/// Executes a remote playback control command received from the website over WebSocket.
+#[cfg(target_os = "windows")]
+pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
+    use std::process::Command;
+
+    let action_ps = match action {
+        "play" => "[void](AwaitBool ($sess.TryPlayAsync()))",
+        "pause" => "[void](AwaitBool ($sess.TryPauseAsync()))",
+        "toggle" => "[void](AwaitBool ($sess.TryTogglePlayPauseAsync()))",
+        "next" => "[void](AwaitBool ($sess.TrySkipNextAsync()))",
+        "previous" => "[void](AwaitBool ($sess.TrySkipPreviousAsync()))",
+        "seek" => {
+            let ms = position_ms.unwrap_or(0);
+            let ticks = ms.saturating_mul(10_000);
+            let script = format!(
+                r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+Function AwaitBool($t) {{ $m = $asTaskGeneric.MakeGenericMethod([bool]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
+Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+$mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
+$sess = $mgr.GetCurrentSession()
+if ($null -eq $sess) {{ exit 1 }}
+[void](AwaitBool ($sess.TryChangePlaybackPositionAsync({ticks})))
+"#
+            );
+            return Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        _ => return false,
+    };
+
+    let ps_script = format!(
+        r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+Function AwaitBool($t) {{ $m = $asTaskGeneric.MakeGenericMethod([bool]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
+Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+$mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
+$sess = $mgr.GetCurrentSession()
+if ($null -eq $sess) {{ exit 1 }}
+{action_ps}
+"#
+    );
+
+    Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
+    use std::process::Command;
+
+    let cmd = match action {
+        "play" => "play",
+        "pause" => "pause",
+        "toggle" => "playpause",
+        "next" => "next track",
+        "previous" => "previous track",
+        "seek" => {
+            let secs = position_ms.unwrap_or(0) as f64 / 1000.0;
+            let script = format!(
+                r#"if application "Spotify" is running then tell application "Spotify" to set player position to {secs:.2}"#
+            );
+            return Command::new("osascript")
+                .arg("-e")
+                .arg(&script)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        _ => return false,
+    };
+
+    let script = format!(
+        r#"if application "Spotify" is running then
+  tell application "Spotify" to {cmd}
+else if application "Music" is running then
+  tell application "Music" to {cmd}
+end if"#
+    );
+    Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
+    use std::process::Command;
+
+    let args: Vec<String> = match action {
+        "play" => vec!["play".into()],
+        "pause" => vec!["pause".into()],
+        "toggle" => vec!["play-pause".into()],
+        "next" => vec!["next".into()],
+        "previous" => vec!["previous".into()],
+        "seek" => {
+            let secs = position_ms.unwrap_or(0) as f64 / 1000.0;
+            vec!["position".into(), format!("{secs:.2}")]
+        }
+        _ => return false,
+    };
+    Command::new("playerctl")
+        .args(&args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn execute_command(_action: &str, _position_ms: Option<u64>) -> bool {
+    false
+}

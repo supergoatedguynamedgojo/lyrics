@@ -8,6 +8,9 @@ import gsap from 'gsap';
 import { Minimize2, Loader2 } from 'lucide-react';
 import type {
   AudioSourceMode,
+  LiveBridgeCommandAction,
+  LiveBridgePayload,
+  LiveBridgePresence,
   SearchResultItem,
   SongTrack,
   VisualMode,
@@ -54,9 +57,19 @@ function getRouteFromPath(): 'studio' | 'live' {
 
 export default function App() {
   const [route, setRoute] = useState<'studio' | 'live'>(getRouteFromPath);
-  const [track, setTrack] = useState<SongTrack>(DEMO_TRACKS[0]);
-  const [settings, setSettings] = useState<VisualSettings>(DEFAULT_SETTINGS);
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [studioTrack, setStudioTrack] = useState<SongTrack>(DEMO_TRACKS[0]);
+  const [liveTrack, setLiveTrack] = useState<SongTrack | null>(null);
+  const [livePayload, setLivePayload] = useState<LiveBridgePayload | null>(null);
+  const [livePresence, setLivePresence] = useState<LiveBridgePresence>({
+    bridgeConnected: false,
+    bridgeCount: 0,
+    viewerCount: 1,
+  });
+  const [settings, setSettings] = useState<VisualSettings>(() => ({
+    ...DEFAULT_SETTINGS,
+    layout: getRouteFromPath() === 'live' ? 'lens' : DEFAULT_SETTINGS.layout,
+  }));
+  const [isPlaying, setIsPlaying] = useState(() => getRouteFromPath() !== 'live');
   const [currentMs, setCurrentMs] = useState(0);
   const [effectsOpen, setEffectsOpen] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
@@ -71,13 +84,20 @@ export default function App() {
   const [aiError, setAiError] = useState<string | null>(null);
 
   const [coverTheme, setCoverTheme] = useState<CoverTheme>(() =>
-    deriveThemeFromTitle(DEMO_TRACKS[0].title, DEMO_TRACKS[0].artist, DEFAULT_SETTINGS.mode)
+    deriveThemeFromTitle(
+      getRouteFromPath() === 'live' ? 'Lyricframe' : DEMO_TRACKS[0].title,
+      getRouteFromPath() === 'live' ? 'Live Standby' : DEMO_TRACKS[0].artist,
+      DEFAULT_SETTINGS.mode
+    )
   );
   const [revealKey, setRevealKey] = useState(0);
   const [modeFlashKey, setModeFlashKey] = useState(0);
 
+  const track: SongTrack | null = route === 'live' ? liveTrack : studioTrack;
+
   const appRef = useRef<HTMLDivElement | null>(null);
-  const timeRef = useRef<number>(1500);
+  const timeRef = useRef<number>(getRouteFromPath() === 'live' ? 0 : 1500);
+  const liveCommandRef = useRef<((action: LiveBridgeCommandAction, positionMs?: number) => void) | null>(null);
   const beatEngineRef = useRef<BeatEngine | null>(null);
   if (!beatEngineRef.current) {
     beatEngineRef.current = new BeatEngine();
@@ -86,7 +106,13 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const onPop = () => setRoute(getRouteFromPath());
+    const onPop = () => {
+      const next = getRouteFromPath();
+      setRoute(next);
+      if (next === 'live') {
+        setSettings((prev) => (prev.layout === 'lens' ? prev : { ...prev, layout: 'lens' }));
+      }
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
@@ -138,13 +164,16 @@ export default function App() {
       window.history.pushState({}, '', path);
     }
     setRoute(next);
+    if (next === 'live') {
+      setSettings((prev) => (prev.layout === 'lens' ? prev : { ...prev, layout: 'lens' }));
+    }
     setEffectsOpen(false);
     setLyricsOpen(false);
   }, []);
 
   const applyTrack = useCallback(
     (nextTrack: SongTrack, startMs = 0, playNow = true) => {
-      setTrack(nextTrack);
+      setStudioTrack(nextTrack);
       setRevealKey((k) => k + 1);
       timeRef.current = startMs;
       setCurrentMs(startMs);
@@ -181,9 +210,14 @@ export default function App() {
   );
 
   const handleSeek = useCallback((ms: number) => {
+    if (!track) return;
     const clamped = Math.max(0, Math.min(track.durationMs, ms));
     timeRef.current = clamped;
     setCurrentMs(clamped);
+    if (route === 'live') {
+      liveCommandRef.current?.('seek', clamped);
+      return;
+    }
     if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
       try {
         audioElRef.current.currentTime = Math.min(
@@ -194,9 +228,17 @@ export default function App() {
         // ignore seek bounds
       }
     }
-  }, [audioMode, track.durationMs]);
+  }, [audioMode, route, track]);
 
   const handleTogglePlay = useCallback(() => {
+    if (route === 'live') {
+      setIsPlaying((prev) => {
+        const next = !prev;
+        liveCommandRef.current?.(next ? 'play' : 'pause');
+        return next;
+      });
+      return;
+    }
     setIsPlaying((prev) => {
       const next = !prev;
       if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
@@ -205,21 +247,25 @@ export default function App() {
       }
       return next;
     });
-  }, [audioMode]);
+  }, [audioMode, route]);
 
   const handleJumpPeak = useCallback(() => {
-    const peak = track.highlights[0];
+    const peak = track?.highlights[0];
     if (peak) handleSeek(peak.startMs);
-  }, [handleSeek, track.highlights]);
+  }, [handleSeek, track]);
 
   const handleCycleDemo = useCallback(
     (delta: number) => {
-      const idx = DEMO_TRACKS.findIndex((d) => d.id === track.id);
+      if (route === 'live') {
+        liveCommandRef.current?.(delta < 0 ? 'previous' : 'next');
+        return;
+      }
+      const idx = DEMO_TRACKS.findIndex((d) => d.id === studioTrack.id);
       const nextIdx =
         idx === -1 ? 0 : (idx + delta + DEMO_TRACKS.length) % DEMO_TRACKS.length;
       applyTrack(DEMO_TRACKS[nextIdx], 0, true);
     },
-    [applyTrack, track.id]
+    [applyTrack, route, studioTrack.id]
   );
 
   const handleSelectMode = useCallback((mode: VisualMode) => {
@@ -324,7 +370,7 @@ export default function App() {
         return;
       }
 
-      if (mode === 'preview' && track.previewUrl && audioElRef.current) {
+      if (mode === 'preview' && track?.previewUrl && audioElRef.current) {
         const el = audioElRef.current;
         el.crossOrigin = 'anonymous';
         el.src = track.previewUrl;
@@ -339,7 +385,7 @@ export default function App() {
         }
       }
     },
-    [track.previewUrl]
+    [track?.previewUrl]
   );
 
   const handleUploadAudio = useCallback(async (file: File) => {
@@ -363,6 +409,7 @@ export default function App() {
   }, []);
 
   const handleAnalyzeWithAi = useCallback(async () => {
+    if (!track) return;
     setAnalyzingAi(true);
     setAiError(null);
     try {
@@ -414,13 +461,27 @@ export default function App() {
         };
       });
 
-      setTrack((prev) => ({
-        ...prev,
-        mood: nextMood,
-        highlights: aiHighlights,
-        lines: updatedLines,
-        aiAnalyzed: true,
-      }));
+      if (route === 'live') {
+        setLiveTrack((prev) =>
+          prev
+            ? {
+                ...prev,
+                mood: nextMood,
+                highlights: aiHighlights,
+                lines: updatedLines,
+                aiAnalyzed: true,
+              }
+            : prev
+        );
+      } else {
+        setStudioTrack((prev) => ({
+          ...prev,
+          mood: nextMood,
+          highlights: aiHighlights,
+          lines: updatedLines,
+          aiAnalyzed: true,
+        }));
+      }
       const meta = MODE_MAP[nextMood.mode as VisualMode] ?? MODE_MAP.inferno;
       setModeFlashKey((k) => k + 1);
       setSettings((prev) => ({
@@ -434,30 +495,60 @@ export default function App() {
     } finally {
       setAnalyzingAi(false);
     }
-  }, [track]);
+  }, [route, track]);
 
-  const handleLiveTrackReceived = useCallback(
-    (incoming: SongTrack, positionMs: number, playNow: boolean) => {
-      setTrack((prev) => {
-        if (prev.title === incoming.title && prev.artist === incoming.artist && prev.source === incoming.source) {
-          if (Math.abs(timeRef.current - positionMs) > 4000) {
-            timeRef.current = positionMs;
-          }
-          setIsPlaying(playNow);
-          return prev;
+  const handleLiveStateReceived = useCallback((payload: LiveBridgePayload) => {
+    setLivePayload(payload);
+    const incoming = payload.track ?? null;
+    if (!incoming) {
+      setLiveTrack(null);
+      setIsPlaying(false);
+      timeRef.current = payload.positionMs ?? 0;
+      setCurrentMs(payload.positionMs ?? 0);
+      return;
+    }
+
+    const pos = payload.positionMs ?? 0;
+    const playNow = Boolean(payload.isPlaying);
+    setLiveTrack((prev) => {
+      if (
+        prev &&
+        prev.title === incoming.title &&
+        prev.artist === incoming.artist &&
+        prev.source === incoming.source
+      ) {
+        if (Math.abs(timeRef.current - pos) > 2500) {
+          timeRef.current = pos;
+          setCurrentMs(pos);
         }
-        timeRef.current = positionMs;
-        setCurrentMs(positionMs);
         setIsPlaying(playNow);
-        setRevealKey((k) => k + 1);
-        const meta = MODE_MAP[incoming.mood.mode] ?? MODE_MAP.inferno;
-        setSettings((s) => {
-          if (!s.autoMoodSync) return s;
-          if (s.mode !== meta.id) setModeFlashKey((k) => k + 1);
-          return { ...s, mode: meta.id, fontStyle: meta.defaultFont, bpmOverride: null };
-        });
-        return incoming;
+        return prev;
+      }
+      timeRef.current = pos;
+      setCurrentMs(pos);
+      setIsPlaying(playNow);
+      setRevealKey((k) => k + 1);
+      const meta = MODE_MAP[incoming.mood.mode] ?? MODE_MAP.inferno;
+      setSettings((s) => {
+        if (!s.autoMoodSync) return s;
+        if (s.mode !== meta.id) setModeFlashKey((k) => k + 1);
+        return { ...s, mode: meta.id, fontStyle: meta.defaultFont, bpmOverride: null };
       });
+      return incoming;
+    });
+  }, []);
+
+  const handleLivePositionSync = useCallback((positionMs: number, playNow: boolean) => {
+    if (Math.abs(timeRef.current - positionMs) > 1500) {
+      timeRef.current = positionMs;
+      setCurrentMs(positionMs);
+    }
+    setIsPlaying(playNow);
+  }, []);
+
+  const handleRegisterCommandSender = useCallback(
+    (fn: ((action: LiveBridgeCommandAction, positionMs?: number) => void) | null) => {
+      liveCommandRef.current = fn;
     },
     []
   );
@@ -522,7 +613,7 @@ export default function App() {
     }
   };
 
-  const bpmDisplay = settings.bpmOverride ?? track.mood.bpm;
+  const bpmDisplay = settings.bpmOverride ?? track?.mood.bpm ?? 98;
 
   return (
     <div
@@ -530,7 +621,8 @@ export default function App() {
       className="relative w-screen h-screen overflow-hidden bg-[#03050C] text-[#F8FAFC]"
       data-route={route}
       data-mode={settings.mode}
-      data-playing={String(isPlaying)}
+      data-layout={settings.layout}
+      data-playing={String(Boolean(track) && isPlaying)}
     >
       {/* Hidden audio element for preview / uploaded file FFT */}
       <audio
@@ -615,7 +707,7 @@ export default function App() {
                 <span>{MODE_MAP[settings.mode].moodName}</span>
                 <span aria-hidden="true" className="text-slate-400">·</span>
                 <span>{MODE_MAP[settings.mode].wipeStyle}</span>
-                {track.aiAnalyzed && (
+                {track?.aiAnalyzed && (
                   <>
                     <span aria-hidden="true" className="text-slate-400">·</span>
                     <span style={{ color: coverTheme.softHex }}>AI tuned</span>
@@ -627,8 +719,12 @@ export default function App() {
 
           {route === 'live' && (
             <LiveBridgePage
-              onTrackReceived={handleLiveTrackReceived}
-              currentTrack={track}
+              onStateReceived={handleLiveStateReceived}
+              onPositionSync={handleLivePositionSync}
+              onPresenceChange={setLivePresence}
+              onRegisterCommandSender={handleRegisterCommandSender}
+              currentTrack={liveTrack}
+              livePayload={livePayload}
               activeMode={settings.mode}
               onSelectMode={handleSelectMode}
               panelOpen={livePanelOpen}
@@ -668,23 +764,25 @@ export default function App() {
             audioMode={audioMode}
             onAudioModeChange={handleAudioModeChange}
             onUploadAudio={handleUploadAudio}
-            hasPreviewUrl={Boolean(track.previewUrl)}
+            hasPreviewUrl={Boolean(track?.previewUrl)}
             audioError={audioError}
             analyzingAi={analyzingAi}
             aiError={aiError}
             onAnalyzeWithAi={() => void handleAnalyzeWithAi()}
-            detectedBpm={track.mood.bpm}
+            detectedBpm={track?.mood.bpm ?? 98}
           />
 
-          <LyricsDrawer
-            open={lyricsOpen}
-            onClose={() => setLyricsOpen(false)}
-            track={track}
-            currentMs={currentMs}
-            onSeek={handleSeek}
-            onSelectTrack={(t) => applyTrack(t, 0, true)}
-            onImportCustomLyrics={handleImportCustomLyrics}
-          />
+          {track && (
+            <LyricsDrawer
+              open={lyricsOpen}
+              onClose={() => setLyricsOpen(false)}
+              track={track}
+              currentMs={currentMs}
+              onSeek={handleSeek}
+              onSelectTrack={(t) => applyTrack(t, 0, true)}
+              onImportCustomLyrics={handleImportCustomLyrics}
+            />
+          )}
 
           <PlaybackDock
             track={track}
@@ -693,6 +791,8 @@ export default function App() {
             activeMode={settings.mode}
             activeLayout={settings.layout}
             bpm={bpmDisplay}
+            isLiveMode={route === 'live'}
+            bridgeConnected={livePresence.bridgeConnected}
             onTogglePlay={handleTogglePlay}
             onSeek={handleSeek}
             onPrevTrack={() => handleCycleDemo(-1)}
@@ -701,6 +801,7 @@ export default function App() {
             onSelectMode={handleSelectMode}
             onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
             onOpenLyrics={() => {
+              if (!track) return;
               setLyricsOpen(true);
               setEffectsOpen(false);
             }}

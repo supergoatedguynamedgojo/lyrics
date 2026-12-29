@@ -1,12 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
 import { Copy, Check, Download, Send, Radio, X, Loader2 } from 'lucide-react';
-import type { LiveBridgePayload, SongTrack, VisualMode } from '../types/lyrics';
+import type {
+  LiveBridgeCommandAction,
+  LiveBridgePayload,
+  LiveBridgePresence,
+  SongTrack,
+  VisualMode,
+} from '../types/lyrics';
 import { VISUAL_MODES } from '../utils/moods';
 
 interface LiveBridgePageProps {
-  onTrackReceived: (track: SongTrack, positionMs: number, isPlaying: boolean, sourceLabel: string) => void;
-  currentTrack: SongTrack;
+  onStateReceived: (payload: LiveBridgePayload) => void;
+  onPositionSync: (positionMs: number, isPlaying: boolean) => void;
+  onPresenceChange: (presence: LiveBridgePresence) => void;
+  onRegisterCommandSender: (
+    fn: ((action: LiveBridgeCommandAction, positionMs?: number) => void) | null
+  ) => void;
+  currentTrack: SongTrack | null;
+  livePayload: LiveBridgePayload | null;
   activeMode: VisualMode;
   onSelectMode: (mode: VisualMode) => void;
   panelOpen: boolean;
@@ -15,8 +27,12 @@ interface LiveBridgePageProps {
 }
 
 export function LiveBridgePage({
-  onTrackReceived,
+  onStateReceived,
+  onPositionSync,
+  onPresenceChange,
+  onRegisterCommandSender,
   currentTrack,
+  livePayload,
   activeMode,
   onSelectMode,
   panelOpen,
@@ -24,13 +40,18 @@ export function LiveBridgePage({
   wallpaperMode,
 }: LiveBridgePageProps) {
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
-  const [lastPayload, setLastPayload] = useState<LiveBridgePayload | null>(null);
+  const [presence, setPresence] = useState<LiveBridgePresence>({
+    bridgeConnected: false,
+    bridgeCount: 0,
+    viewerCount: 1,
+  });
   const [pushTitle, setPushTitle] = useState('');
   const [pushArtist, setPushArtist] = useState('');
   const [pushing, setPushing] = useState(false);
   const [pushMsg, setPushMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const panelRef = useRef<HTMLElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     if (!panelOpen || !panelRef.current) return;
@@ -46,31 +67,125 @@ export function LiveBridgePage({
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const crossCompileCmd = `rustup target add x86_64-pc-windows-gnu && cargo build --release --target x86_64-pc-windows-gnu`;
-  const runCommand = `lyricframe-bridge.exe --url ${origin}`;
-  const cliPushCmd = `lyricframe-bridge.exe --url ${origin} --track "Starlight Meridian" --artist "Kaelen North"`;
+  const runCommand = `.\\lyricframe-bridge.exe --url ${origin}`;
+  const cliPushCmd = `.\\lyricframe-bridge.exe --url ${origin} --track "Starlight Meridian" --artist "Kaelen North"`;
 
+  // 2-way realtime WebSocket connection (/ws/live?role=browser)
   useEffect(() => {
-    const es = new EventSource('/api/live/stream');
-    es.onopen = () => setConnState('connected');
-    es.onerror = () => setConnState('reconnecting');
-    es.addEventListener('track', (evt) => {
-      try {
-        const data = JSON.parse((evt as MessageEvent).data) as LiveBridgePayload;
-        setLastPayload(data);
-        if (data.track) {
-          onTrackReceived(
-            data.track,
-            data.positionMs ?? 0,
-            data.isPlaying ?? true,
-            data.source || 'Live Bridge'
-          );
-        }
-      } catch {
-        // ignore malformed event
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const sendCommand = (action: LiveBridgeCommandAction, positionMs?: number) => {
+      const ws = wsRef.current;
+      const msg = {
+        type: 'command',
+        action,
+        ...(typeof positionMs === 'number' ? { positionMs: Math.round(positionMs) } : {}),
+      };
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+        return;
       }
-    });
-    return () => es.close();
-  }, [onTrackReceived]);
+      // Graceful HTTP fallback if WS is mid-reconnect
+      void fetch('/api/live/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, positionMs }),
+      }).catch(() => {});
+    };
+
+    onRegisterCommandSender(sendCommand);
+
+    const connectWs = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${window.location.host}/ws/live?role=browser`;
+
+      try {
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          attempt = 0;
+          setConnState('connected');
+          ws.send(JSON.stringify({ type: 'request_sync' }));
+        };
+
+        ws.onmessage = (evt) => {
+          try {
+            const data = JSON.parse(String(evt.data)) as {
+              type?: string;
+              state?: LiveBridgePayload;
+              presence?: LiveBridgePresence;
+              positionMs?: number;
+              isPlaying?: boolean;
+              bridgeConnected?: boolean;
+              bridgeCount?: number;
+              viewerCount?: number;
+            };
+
+            if (data.type === 'presence') {
+              const p: LiveBridgePresence = {
+                bridgeConnected: Boolean(data.bridgeConnected),
+                bridgeCount: Number(data.bridgeCount) || 0,
+                viewerCount: Number(data.viewerCount) || 1,
+              };
+              setPresence(p);
+              onPresenceChange(p);
+              return;
+            }
+
+            if (data.presence) {
+              setPresence(data.presence);
+              onPresenceChange(data.presence);
+            }
+
+            if ((data.type === 'state' || data.type === 'track') && data.state) {
+              onStateReceived(data.state);
+              return;
+            }
+
+            if (data.type === 'position' && typeof data.positionMs === 'number') {
+              onPositionSync(data.positionMs, Boolean(data.isPlaying));
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        ws.onerror = () => {
+          setConnState('reconnecting');
+        };
+
+        ws.onclose = () => {
+          wsRef.current = null;
+          if (closed) return;
+          setConnState('reconnecting');
+          const delay = Math.min(8000, 900 * Math.pow(1.6, attempt));
+          attempt += 1;
+          reconnectTimer = setTimeout(connectWs, delay);
+        };
+      } catch {
+        setConnState('reconnecting');
+        reconnectTimer = setTimeout(connectWs, 2000);
+      }
+    };
+
+    connectWs();
+
+    return () => {
+      closed = true;
+      onRegisterCommandSender(null);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        wsRef.current?.close();
+      } catch {
+        // ignore close error
+      }
+      wsRef.current = null;
+    };
+  }, [onPositionSync, onPresenceChange, onRegisterCommandSender, onStateReceived]);
 
   const handleManualPush = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,13 +213,9 @@ export function LiveBridgePage({
         setPushMsg(data?.error || 'Push failed.');
         return;
       }
-      if (data?.state?.error) {
-        setPushMsg(data.state.error);
-      } else {
-        setPushMsg(`Now displaying "${data?.state?.title ?? t}".`);
-        setPushTitle('');
-        setPushArtist('');
-      }
+      setPushMsg(`Queued "${t}". Fetching best synced lyrics...`);
+      setPushTitle('');
+      setPushArtist('');
     } catch {
       setPushMsg('Could not reach /api/live/update.');
     } finally {
@@ -124,28 +235,31 @@ export function LiveBridgePage({
 
   if (wallpaperMode) return null;
 
+  const isFetching = livePayload?.status === 'fetching' && Boolean(livePayload.title);
+  const fetchError = livePayload?.status === 'error' ? livePayload.error : null;
+
   return (
     <>
-      {/* Subtle Live Receiver Pill-Free Status & Setup Toggle */}
-      <div className="lf-boot fixed top-16 left-5 md:left-7 z-30 flex items-center gap-4">
+      {/* Subtle 2-way WebSocket Status & Setup Toggle */}
+      <div className="lf-boot fixed top-16 left-5 md:left-7 z-30 flex items-center gap-3">
         <div className="flex items-center gap-2 text-xs text-slate-200 bg-[#040916]/65 backdrop-blur-md px-3 py-1.5 rounded-lg border border-white/10">
           <Radio
             size={13}
             className={
-              connState === 'connected' ? 'text-emerald-400' : 'text-sky-300'
+              presence.bridgeConnected
+                ? 'text-emerald-400'
+                : connState === 'connected'
+                  ? 'text-sky-300'
+                  : 'text-amber-300'
             }
             aria-hidden="true"
           />
           <span>
-            {connState === 'connected'
-              ? 'Bridge connected'
-              : connState === 'reconnecting'
-                ? 'Reconnecting stream'
-                : 'Connecting stream'}
-          </span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span className="text-slate-300/80 truncate max-w-[180px]">
-            {lastPayload?.source || 'Ready'}
+            {presence.bridgeConnected
+              ? `Bridge live (${presence.bridgeCount})`
+              : connState === 'connected'
+                ? 'Socket ready'
+                : 'Reconnecting'}
           </span>
         </div>
 
@@ -158,18 +272,63 @@ export function LiveBridgePage({
         </button>
       </div>
 
+      {/* Minimal Standby View when NO live track has been sent (no sample song!) */}
+      {!currentTrack && !panelOpen && (
+        <div className="fixed inset-0 z-10 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
+          <div className="pointer-events-auto max-w-md space-y-3">
+            {isFetching ? (
+              <>
+                <Loader2
+                  size={22}
+                  className="mx-auto animate-spin"
+                  style={{ color: 'var(--lf-accent)' }}
+                />
+                <h2 className="text-xl md:text-2xl font-semibold tracking-tight text-white">
+                  {livePayload?.title}
+                </h2>
+                <p className="text-xs text-slate-300/80">
+                  {livePayload?.artist ? `${livePayload.artist} · ` : ''}Fetching synced lyrics...
+                </p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-2xl md:text-3xl font-semibold tracking-tight text-white/92">
+                  Waiting for live track
+                </h2>
+                <p className="text-xs md:text-sm text-slate-300/75 leading-relaxed">
+                  {fetchError
+                    ? fetchError
+                    : presence.bridgeConnected
+                      ? 'Your bridge is connected. Start playing a song to light up the lens.'
+                      : 'Connect the Rust 2-way bridge or send a track to start.'}
+                </p>
+                <div className="pt-2 flex items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePanel(true)}
+                    className="px-4 py-2 rounded-xl bg-white text-[#040916] text-xs font-semibold hover:bg-slate-100 transition-colors"
+                  >
+                    Open Bridge Setup
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Collapsible Setup & Quick-Push Drawer */}
       {panelOpen && (
         <aside
           ref={panelRef}
           aria-label="Live bridge setup and sender"
-          className="fixed top-28 left-5 md:left-7 bottom-24 w-[min(410px,calc(100vw-2.5rem))] z-40 rounded-2xl bg-[#040916]/90 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
+          className="fixed top-28 left-5 md:left-7 bottom-24 w-[min(420px,calc(100vw-2.5rem))] z-40 rounded-2xl bg-[#040916]/90 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
         >
           <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
             <div>
-              <h2 className="text-sm font-semibold text-white">Rust Standalone CLI Bridge</h2>
+              <h2 className="text-sm font-semibold text-white">Rust 2-Way WebSocket Bridge</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Cross-compiles to Windows .exe · reads SMTC, Spotify, Apple Music &amp; playerctl
+                Live socket sync + remote Play / Pause / Skip / Seek
               </p>
             </div>
             <button
@@ -209,21 +368,17 @@ export function LiveBridgePage({
                   className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-[#040916] text-xs font-semibold transition-colors disabled:opacity-50"
                 >
                   {pushing ? <Loader2 size={14} className="animate-spin" /> : <Send size={13} />}
-                  <span>{pushing ? 'Fetching lyrics...' : 'Push to /live Display'}</span>
+                  <span>{pushing ? 'Sending...' : 'Send to /live Socket'}</span>
                 </button>
               </form>
-              {pushMsg && (
-                <p className="text-xs leading-relaxed text-slate-200">{pushMsg}</p>
-              )}
-              {lastPayload?.error && (
-                <p className="text-xs text-rose-300 leading-relaxed">{lastPayload.error}</p>
-              )}
+              {pushMsg && <p className="text-xs leading-relaxed text-slate-200">{pushMsg}</p>}
+              {fetchError && <p className="text-xs text-rose-300 leading-relaxed">{fetchError}</p>}
             </section>
 
             {/* Standalone Rust CLI Bundle Download */}
             <section className="space-y-3 border-t border-white/8 pt-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-medium text-slate-200">Standalone Rust CLI</h3>
+                <h3 className="text-xs font-medium text-slate-200">Windows PowerShell Command</h3>
                 <a
                   href="/api/live/rust-bridge"
                   download="lyricframe-bridge-rust.zip"
@@ -235,15 +390,8 @@ export function LiveBridgePage({
                 </a>
               </div>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Zero-dependency Rust binary using pure-Rust TLS. Includes Windows cross-compilation scripts (build-windows.sh, build-windows.ps1), Cargo config, and GitHub Actions workflow.
+                PowerShell requires <code className="text-slate-200">.\</code> before local executables. Connects to <code className="text-slate-200">/ws/live?role=bridge</code> for instant 2-way sync without timeouts.
               </p>
-
-              <div className="space-y-1.5">
-                <div className="text-[11px] text-slate-300">Cross-compile for Windows (.exe):</div>
-                <pre className="rounded-xl bg-black/50 border border-white/10 p-2.5 overflow-x-auto font-mono text-[10.5px] text-slate-300">
-                  {crossCompileCmd}
-                </pre>
-              </div>
 
               <div className="rounded-xl bg-black/55 border border-white/10 p-3 font-mono text-[11px] text-neutral-200 flex items-center justify-between gap-2">
                 <code className="truncate">{runCommand}</code>
@@ -258,13 +406,14 @@ export function LiveBridgePage({
               </div>
 
               <div className="text-[11px] text-neutral-400 space-y-1.5 leading-relaxed">
-                <div>Or push a single song directly from Windows PowerShell / CMD:</div>
+                <div>One-shot manual push from PowerShell:</div>
                 <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
                   {cliPushCmd}
                 </pre>
-                <div>
-                  Endpoint: <span className="font-mono text-neutral-200">POST {origin}/api/live/update</span>
-                </div>
+                <div>Cross-compile for Windows (.exe):</div>
+                <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
+                  {crossCompileCmd}
+                </pre>
               </div>
             </section>
 
@@ -291,10 +440,16 @@ export function LiveBridgePage({
 
             {/* Current Track Summary */}
             <section className="border-t border-white/8 pt-3 text-xs text-neutral-400">
-              <div className="text-neutral-200 font-medium">{currentTrack.title}</div>
-              <div className="mt-0.5">
-                {currentTrack.artist} · {currentTrack.source} · {currentTrack.syncTier} sync
-              </div>
+              {currentTrack ? (
+                <>
+                  <div className="text-neutral-200 font-medium">{currentTrack.title}</div>
+                  <div className="mt-0.5">
+                    {currentTrack.artist} · {currentTrack.source} · {currentTrack.syncTier} sync
+                  </div>
+                </>
+              ) : (
+                <div>No active track received yet.</div>
+              )}
             </section>
           </div>
         </aside>

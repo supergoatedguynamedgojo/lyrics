@@ -97,6 +97,20 @@ export interface SearchResultItem {
   neteaseId?: number;
 }
 
+export type LiveBridgeCommandAction =
+  | 'play'
+  | 'pause'
+  | 'toggle'
+  | 'next'
+  | 'previous'
+  | 'seek';
+
+export interface LiveBridgePresence {
+  bridgeConnected: boolean;
+  bridgeCount: number;
+  viewerCount: number;
+}
+
 export interface LiveBridgePayload {
   title: string;
   artist: string;
@@ -105,6 +119,7 @@ export interface LiveBridgePayload {
   durationMs?: number;
   isPlaying?: boolean;
   source?: string;
+  status?: 'idle' | 'fetching' | 'ready' | 'error';
   updatedAt: number;
   track?: SongTrack | null;
   error?: string | null;
