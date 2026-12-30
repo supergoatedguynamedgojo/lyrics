@@ -121,6 +121,7 @@ export interface LiveBridgePayload {
   source?: string;
   status?: 'idle' | 'fetching' | 'ready' | 'error';
   updatedAt: number;
+  serverTs?: number;
   track?: SongTrack | null;
   rawLyrics?: {
     title: string;
@@ -156,4 +157,5 @@ export interface VisualSettings {
   albumBlur: number; // 12..80 px equivalent
   coverTintStrength: number; // 0..1
   filmGrain: boolean;
+  hidePlayerInWallpaper: boolean;
 }

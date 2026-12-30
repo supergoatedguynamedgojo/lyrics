@@ -319,6 +319,13 @@ export function EffectsDrawer({
             checked={settings.autoMoodSync}
             onToggle={() => onChange({ autoMoodSync: !settings.autoMoodSync })}
           />
+          <ToggleRow
+            label="Hide player in wallpaper mode"
+            checked={settings.hidePlayerInWallpaper}
+            onToggle={() =>
+              onChange({ hidePlayerInWallpaper: !settings.hidePlayerInWallpaper })
+            }
+          />
         </section>
 
         {/* Audio Reactivity Input */}

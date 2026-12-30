@@ -16,6 +16,7 @@ interface WallpaperCanvasProps {
   beatEngine: BeatEngine;
   onBeatTick?: (ms: number) => void;
   onCoverThemeChange?: (theme: CoverTheme) => void;
+  hidePlayer?: boolean;
   className?: string;
 }
 
@@ -27,6 +28,7 @@ export function WallpaperCanvas({
   beatEngine,
   onBeatTick,
   onCoverThemeChange,
+  hidePlayer = false,
   className = '',
 }: WallpaperCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -37,6 +39,7 @@ export function WallpaperCanvas({
   const playingRef = useRef(isPlaying);
   const onTickRef = useRef(onBeatTick);
   const onThemeRef = useRef(onCoverThemeChange);
+  const hidePlayerRef = useRef(hidePlayer);
   const coverImageRef = useRef<HTMLImageElement | null>(null);
   const coverThemeRef = useRef<CoverTheme | null>(null);
 
@@ -59,6 +62,10 @@ export function WallpaperCanvas({
   useEffect(() => {
     onThemeRef.current = onCoverThemeChange;
   }, [onCoverThemeChange]);
+
+  useEffect(() => {
+    hidePlayerRef.current = hidePlayer;
+  }, [hidePlayer]);
 
   // Mount canvas engine once
   useEffect(() => {
@@ -105,7 +112,8 @@ export function WallpaperCanvas({
         curSettings,
         beatEngine,
         now / 1000,
-        dtSec
+        dtSec,
+        hidePlayerRef.current
       );
 
       if (now - lastUiReport > 85) {

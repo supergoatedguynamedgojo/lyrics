@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
-import { Minimize2, Loader2 } from 'lucide-react';
+import { Minimize2, Loader2, Eye, EyeOff } from 'lucide-react';
 import type {
   AudioSourceMode,
   LiveBridgeCommandAction,
@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS: VisualSettings = {
   albumBlur: 44,
   coverTintStrength: 0.45,
   filmGrain: true,
+  hidePlayerInWallpaper: true,
 };
 
 function getRouteFromPath(): 'studio' | 'live' {
@@ -526,12 +527,18 @@ export default function App() {
         prev.source === incoming.source
       ) {
         const prevServerPos = lastServerPosRef.current;
-        const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 400;
-        if (serverMoved) {
+        const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 100;
+        const isFrozenZeroWhilePlaying =
+          playNow && pos < 250 && timeRef.current > 2200 && !serverMoved;
+        if (!isFrozenZeroWhilePlaying && serverMoved) {
           lastServerPosRef.current = pos;
-          if (Math.abs(timeRef.current - pos) > 900) {
+          const drift = Math.abs(timeRef.current - pos);
+          if (drift > 220) {
             timeRef.current = pos;
             setCurrentMs(pos);
+          } else if (drift > 12) {
+            const nudged = timeRef.current + (pos - timeRef.current) * 0.45;
+            timeRef.current = nudged;
           }
         }
         setIsPlaying(playNow);
@@ -558,14 +565,18 @@ export default function App() {
     const pos = Math.max(0, positionMs);
     const prevServerPos = lastServerPosRef.current;
     // Ignore repeated frozen timestamps (e.g. players reporting 0 while actively playing)
-    const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 400;
+    const serverMoved = prevServerPos < 0 || Math.abs(pos - prevServerPos) > 100;
     const isFrozenZeroWhilePlaying = playNow && pos < 250 && timeRef.current > 2200 && !serverMoved;
 
     if (!isFrozenZeroWhilePlaying && serverMoved) {
       lastServerPosRef.current = pos;
-      if (Math.abs(timeRef.current - pos) > 900) {
+      const drift = Math.abs(timeRef.current - pos);
+      if (drift > 220) {
         timeRef.current = pos;
         setCurrentMs(pos);
+      } else if (drift > 12) {
+        const nudged = timeRef.current + (pos - timeRef.current) * 0.45;
+        timeRef.current = nudged;
       }
     }
     setIsPlaying(playNow);
@@ -613,6 +624,11 @@ export default function App() {
         handleTogglePlay();
       } else if (e.key.toLowerCase() === 'f') {
         setWallpaperMode((prev) => !prev);
+      } else if (e.key.toLowerCase() === 'h') {
+        setSettings((prev) => ({
+          ...prev,
+          hidePlayerInWallpaper: !prev.hidePlayerInWallpaper,
+        }));
       } else if (e.key.toLowerCase() === 'p') {
         handleJumpPeak();
       }
@@ -671,6 +687,7 @@ export default function App() {
           beatEngine={beatEngineRef.current!}
           onBeatTick={setCurrentMs}
           onCoverThemeChange={setCoverTheme}
+          hidePlayer={wallpaperMode && settings.hidePlayerInWallpaper}
         />
       </div>
 
@@ -682,17 +699,67 @@ export default function App() {
         modeFlashKey={modeFlashKey}
       />
 
-      {/* Wallpaper Mode discreet exit */}
+      {/* Wallpaper Mode discreet hover controls (Hide/Show Player + Exit) */}
       {wallpaperMode && (
-        <button
-          type="button"
-          onClick={exitWallpaper}
-          aria-label="Exit wallpaper mode"
-          className="fixed top-4 right-4 z-50 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white opacity-30 hover:opacity-100 transition-opacity"
-        >
-          <Minimize2 size={13} />
-          <span>Exit</span>
-        </button>
+        <>
+          <div className="fixed top-4 right-4 z-50 flex items-center gap-2 opacity-25 hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((prev) => ({
+                  ...prev,
+                  hidePlayerInWallpaper: !prev.hidePlayerInWallpaper,
+                }))
+              }
+              aria-label={
+                settings.hidePlayerInWallpaper
+                  ? 'Show player in wallpaper mode'
+                  : 'Hide player in wallpaper mode'
+              }
+              title="Toggle player (H)"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white hover:bg-[#040916]/90 transition-colors"
+            >
+              {settings.hidePlayerInWallpaper ? <Eye size={13} /> : <EyeOff size={13} />}
+              <span>{settings.hidePlayerInWallpaper ? 'Show Player' : 'Hide Player'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={exitWallpaper}
+              aria-label="Exit wallpaper mode"
+              title="Exit wallpaper mode (Esc)"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white hover:bg-[#040916]/90 transition-colors"
+            >
+              <Minimize2 size={13} />
+              <span>Exit</span>
+            </button>
+          </div>
+
+          {!settings.hidePlayerInWallpaper && (
+            <PlaybackDock
+              track={track}
+              currentMs={currentMs}
+              isPlaying={isPlaying}
+              activeMode={settings.mode}
+              activeLayout={settings.layout}
+              bpm={bpmDisplay}
+              isLiveMode={route === 'live'}
+              bridgeConnected={livePresence.bridgeConnected}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onPrevTrack={() => handleCycleDemo(-1)}
+              onNextTrack={() => handleCycleDemo(1)}
+              onJumpPeak={handleJumpPeak}
+              onSelectMode={handleSelectMode}
+              onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
+              onOpenLyrics={() => {
+                if (!track) return;
+                setWallpaperMode(false);
+                setLyricsOpen(true);
+                setEffectsOpen(false);
+              }}
+            />
+          )}
+        </>
       )}
 
       {/* Standard Studio & Live Chrome */}

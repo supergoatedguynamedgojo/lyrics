@@ -38,7 +38,7 @@ struct Cli {
     token: Option<String>,
 
     /// Polling interval in milliseconds when watching active media players
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 150)]
     interval: u64,
 
     /// Send a specific song title directly via HTTP and exit
@@ -115,12 +115,14 @@ fn push_track_http(
     }
 }
 
-fn set_stream_timeout(stream: &MaybeTlsStream<std::net::TcpStream>, timeout: Option<Duration>) {
+fn configure_client_stream(stream: &MaybeTlsStream<std::net::TcpStream>, timeout: Option<Duration>) {
     match stream {
         MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_nodelay(true);
             let _ = tcp.set_read_timeout(timeout);
         }
         MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_nodelay(true);
             let _ = tls.sock.set_read_timeout(timeout);
         }
         _ => {}
@@ -162,7 +164,7 @@ fn run_websocket_session(
     }
 
     let (mut socket, _resp) = connect(request).map_err(|e| format!("WebSocket connect failed: {e}"))?;
-    set_stream_timeout(socket.get_ref(), Some(Duration::from_millis(120)));
+    configure_client_stream(socket.get_ref(), Some(Duration::from_millis(12)));
 
     println!("Connected (2-way WebSocket) -> {ws_url}");
     let mut last_key = String::new();
@@ -248,7 +250,7 @@ fn run_websocket_session(
                     last_pos_at = Instant::now();
                     last_pos_push = Instant::now();
                 } else {
-                    let raw_changed = current.position_ms.abs_diff(last_raw_pos_ms) > 400;
+                    let raw_changed = current.position_ms.abs_diff(last_raw_pos_ms) > 120;
                     let expected_pos = if current.is_playing {
                         last_pos_ms.saturating_add(last_pos_at.elapsed().as_millis() as u64)
                     } else {
@@ -256,9 +258,9 @@ fn run_websocket_session(
                     };
                     let drift = current.position_ms.abs_diff(expected_pos);
                     let jumped = raw_changed
-                        && if current.is_playing { drift > 1500 } else { drift > 600 };
+                        && if current.is_playing { drift > 350 } else { drift > 200 };
                     let periodic =
-                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_secs(2);
+                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_millis(900);
                     if jumped || periodic {
                         socket
                             .send(Message::Text(position_sync_json(&current)))
@@ -280,13 +282,13 @@ fn run_websocket_session(
             let _ = socket.send(Message::Text(json!({ "type": "ping" }).to_string()));
         }
 
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(8));
     }
 }
 
 fn main() {
     let cli = Cli::parse();
-    let poll_every = Duration::from_millis(cli.interval.max(400));
+    let poll_every = Duration::from_millis(cli.interval.max(50));
 
     // Direct manual push mode (--track "...") or single detection push (--once)
     if cli.track.is_some() || cli.once {

@@ -14,6 +14,210 @@ pub struct NowPlaying {
     pub source: String,
 }
 
+#[cfg(target_os = "windows")]
+mod win_daemon {
+    use super::{parse_pipe_record, NowPlaying};
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    const BOOTSTRAP_PS: &str = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+$mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]
+$propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]
+$mgr = $null
+try { $mgr = Await ($mgrType::RequestAsync()) $mgrType } catch { $mgr = $null }
+$sig = '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);'
+$mediaKey = Add-Type -MemberDefinition $sig -Name 'LfMediaKey' -Namespace 'LfWin32' -PassThru
+
+Function EnsureMgr {
+  if ($null -eq $script:mgr) {
+    try { $script:mgr = Await ($mgrType::RequestAsync()) $mgrType } catch { $script:mgr = $null }
+  }
+  return $script:mgr
+}
+
+Function SendKey([byte]$vk) {
+  $mediaKey::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
+  $mediaKey::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
+}
+
+while (($cmd = [Console]::In.ReadLine()) -ne $null) {
+  $cmd = $cmd.Trim()
+  if ($cmd -eq 'QUIT') { break }
+  try {
+    $m = EnsureMgr
+    $sess = if ($null -ne $m) { $m.GetCurrentSession() } else { $null }
+    if ($cmd -eq 'POLL') {
+      if ($null -eq $sess) {
+        [Console]::Out.WriteLine('NONE')
+      } else {
+        $props = Await ($sess.TryGetMediaPropertiesAsync()) $propsType
+        $info = $sess.GetPlaybackInfo()
+        $tl = $sess.GetTimelineProperties()
+        $status = if ($info.PlaybackStatus -eq 'Playing') { 'playing' } else { 'paused' }
+        $pos = $tl.Position - $tl.StartTime
+        if ($info.PlaybackStatus -eq 'Playing' -and $tl.LastUpdatedTime.Year -gt 2000) {
+          $elapsed = [DateTimeOffset]::UtcNow - $tl.LastUpdatedTime.ToUniversalTime()
+          if ($elapsed.TotalMilliseconds -gt 0 -and $elapsed.TotalMilliseconds -lt 600000) {
+            $pos = $pos + $elapsed
+          }
+        }
+        $dur = $tl.EndTime - $tl.StartTime
+        $posMs = [int64][Math]::Max(0, $pos.TotalMilliseconds)
+        $durMs = [int64][Math]::Max(0, $dur.TotalMilliseconds)
+        if ($durMs -gt 0 -and $posMs -gt $durMs) { $posMs = $durMs }
+        [Console]::Out.WriteLine('Windows SMTC|||' + $props.Title + '|||' + $props.Artist + '|||' + $props.AlbumTitle + '|||' + $posMs + '|||' + $durMs + '|||' + $status)
+      }
+    } elseif ($cmd -eq 'PLAY') {
+      $ok = $false
+      if ($null -ne $sess) { $ok = [bool](Await ($sess.TryPlayAsync()) ([bool])) }
+      if (-not $ok) { SendKey 0xB3; $ok = $true }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } elseif ($cmd -eq 'PAUSE') {
+      $ok = $false
+      if ($null -ne $sess) { $ok = [bool](Await ($sess.TryPauseAsync()) ([bool])) }
+      if (-not $ok) { SendKey 0xB3; $ok = $true }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } elseif ($cmd -eq 'TOGGLE') {
+      $ok = $false
+      if ($null -ne $sess) { $ok = [bool](Await ($sess.TryTogglePlayPauseAsync()) ([bool])) }
+      if (-not $ok) { SendKey 0xB3; $ok = $true }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } elseif ($cmd -eq 'NEXT') {
+      $ok = $false
+      if ($null -ne $sess) { $ok = [bool](Await ($sess.TrySkipNextAsync()) ([bool])) }
+      if (-not $ok) { SendKey 0xB0; $ok = $true }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } elseif ($cmd -eq 'PREV') {
+      $ok = $false
+      if ($null -ne $sess) { $ok = [bool](Await ($sess.TrySkipPreviousAsync()) ([bool])) }
+      if (-not $ok) { SendKey 0xB1; $ok = $true }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } elseif ($cmd.StartsWith('SEEK ')) {
+      $ticks = [int64]($cmd.Substring(5))
+      $ok = $false
+      if ($null -ne $sess) {
+        $tl = $sess.GetTimelineProperties()
+        $target = [int64]($ticks + $tl.StartTime.Ticks)
+        $ok = [bool](Await ($sess.TryChangePlaybackPositionAsync($target)) ([bool]))
+      }
+      [Console]::Out.WriteLine($(if ($ok) { 'OK' } else { 'ERR' }))
+    } else {
+      [Console]::Out.WriteLine('ERR')
+    }
+  } catch {
+    $script:mgr = $null
+    [Console]::Out.WriteLine('NONE')
+  }
+  [Console]::Out.Flush()
+}
+"#;
+
+    struct PsWorker {
+        _child: Child,
+        stdin: BufWriter<ChildStdin>,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl PsWorker {
+        fn spawn() -> Option<Self> {
+            let mut child = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    BOOTSTRAP_PS,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+
+            let stdin = BufWriter::new(child.stdin.take()?);
+            let stdout = BufReader::new(child.stdout.take()?);
+            Some(Self {
+                _child: child,
+                stdin,
+                stdout,
+            })
+        }
+
+        fn send_line(&mut self, line: &str) -> Option<String> {
+            self.stdin.write_all(line.as_bytes()).ok()?;
+            self.stdin.write_all(b"\n").ok()?;
+            self.stdin.flush().ok()?;
+            let mut resp = String::new();
+            let n = self.stdout.read_line(&mut resp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some(resp.trim().to_string())
+        }
+    }
+
+    // Separate warm workers so Play/Pause/Seek commands NEVER wait behind a media poll
+    static POLL_WORKER: OnceLock<Mutex<Option<PsWorker>>> = OnceLock::new();
+    static CMD_WORKER: OnceLock<Mutex<Option<PsWorker>>> = OnceLock::new();
+
+    fn run_on(slot: &'static OnceLock<Mutex<Option<PsWorker>>>, line: &str) -> Option<String> {
+        let mutex = slot.get_or_init(|| Mutex::new(None));
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = PsWorker::spawn();
+        }
+        if let Some(worker) = guard.as_mut() {
+            if let Some(resp) = worker.send_line(line) {
+                return Some(resp);
+            }
+        }
+        // Broken pipe / crashed helper: respawn once transparently
+        *guard = PsWorker::spawn();
+        guard.as_mut()?.send_line(line)
+    }
+
+    pub fn detect() -> Option<NowPlaying> {
+        let resp = run_on(&POLL_WORKER, "POLL")?;
+        if resp.is_empty() || resp == "NONE" {
+            return None;
+        }
+        parse_pipe_record(&resp)
+    }
+
+    pub fn execute(action: &str, position_ms: Option<u64>) -> bool {
+        let cmd = match action {
+            "play" => "PLAY".to_string(),
+            "pause" => "PAUSE".to_string(),
+            "toggle" => "TOGGLE".to_string(),
+            "next" => "NEXT".to_string(),
+            "previous" => "PREV".to_string(),
+            "seek" => {
+                let ticks: i64 = (position_ms.unwrap_or(0).min(3_600_000) as i64).saturating_mul(10_000);
+                format!("SEEK {ticks}")
+            }
+            _ => return false,
+        };
+        matches!(run_on(&CMD_WORKER, &cmd).as_deref(), Some("OK"))
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn detect_now_playing() -> Option<NowPlaying> {
     use std::process::Command;
@@ -86,49 +290,7 @@ pub fn detect_now_playing() -> Option<NowPlaying> {
 
 #[cfg(target_os = "windows")]
 pub fn detect_now_playing() -> Option<NowPlaying> {
-    use std::process::Command;
-
-    // Reads Windows System Media Transport Controls (Spotify, Chrome, Apple Music, Tidal, etc.)
-    let ps_script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-Function Await($WinRtTask, $ResultType) {
-  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-  $netTask = $asTask.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-  $netTask.Result
-}
-[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
-$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-$sess = $mgr.GetCurrentSession()
-if ($null -eq $sess) { exit 0 }
-$props = Await ($sess.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
-$info = $sess.GetPlaybackInfo()
-$tl = $sess.GetTimelineProperties()
-$status = if ($info.PlaybackStatus -eq 'Playing') { 'playing' } else { 'paused' }
-$pos = $tl.Position - $tl.StartTime
-if ($info.PlaybackStatus -eq 'Playing' -and $tl.LastUpdatedTime.Year -gt 2000) {
-  $elapsed = [DateTimeOffset]::UtcNow - $tl.LastUpdatedTime.ToUniversalTime()
-  if ($elapsed.TotalMilliseconds -gt 0 -and $elapsed.TotalMilliseconds -lt 600000) {
-    $pos = $pos + $elapsed
-  }
-}
-$dur = $tl.EndTime - $tl.StartTime
-$posMs = [int64][Math]::Max(0, $pos.TotalMilliseconds)
-$durMs = [int64][Math]::Max(0, $dur.TotalMilliseconds)
-if ($durMs -gt 0 -and $posMs -gt $durMs) { $posMs = $durMs }
-Write-Output ("Windows SMTC|||" + $props.Title + "|||" + $props.Artist + "|||" + $props.AlbumTitle + "|||" + $posMs + "|||" + $durMs + "|||" + $status)
-"#;
-
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    parse_pipe_record(&line)
+    win_daemon::detect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -161,87 +323,7 @@ fn parse_pipe_record(line: &str) -> Option<NowPlaying> {
 /// Executes a remote playback control command received from the website over WebSocket.
 #[cfg(target_os = "windows")]
 pub fn execute_command(action: &str, position_ms: Option<u64>) -> bool {
-    use std::process::Command;
-
-    let (action_ps, fallback_vk) = match action {
-        "play" => ("[void](AwaitBool ($sess.TryPlayAsync()))", Some(0xB3u8)),
-        "pause" => ("[void](AwaitBool ($sess.TryPauseAsync()))", Some(0xB3u8)),
-        "toggle" => ("[void](AwaitBool ($sess.TryTogglePlayPauseAsync()))", Some(0xB3u8)),
-        "next" => ("[void](AwaitBool ($sess.TrySkipNextAsync()))", Some(0xB0u8)),
-        "previous" => ("[void](AwaitBool ($sess.TrySkipPreviousAsync()))", Some(0xB1u8)),
-        "seek" => {
-            let ms = position_ms.unwrap_or(0);
-            let ticks: i64 = (ms.min(3_600_000) as i64).saturating_mul(10_000);
-            let script = format!(
-                r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-Function AwaitBool($t) {{ $m = $asTaskGeneric.MakeGenericMethod([bool]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
-Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
-[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
-$mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
-$sess = $mgr.GetCurrentSession()
-if ($null -eq $sess) {{ exit 1 }}
-$tl = $sess.GetTimelineProperties()
-$target = [int64]({ticks} + $tl.StartTime.Ticks)
-$ok = AwaitBool ($sess.TryChangePlaybackPositionAsync($target))
-if (-not $ok) {{ exit 2 }}
-"#
-            );
-            return Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-        }
-        _ => return false,
-    };
-
-    let ps_script = format!(
-        r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-Function AwaitBool($t) {{ $m = $asTaskGeneric.MakeGenericMethod([bool]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
-Function AwaitMgr($t) {{ $m = $asTaskGeneric.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); $n = $m.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }}
-[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
-$mgr = AwaitMgr ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())
-$sess = $mgr.GetCurrentSession()
-if ($null -ne $sess) {{
-  {action_ps}
-  exit 0
-}}
-exit 1
-"#
-    );
-
-    let smtc_ok = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if smtc_ok {
-        return true;
-    }
-
-    // Fallback to Windows hardware media keys so Chrome/Spotify/VLC always respond
-    if let Some(vk) = fallback_vk {
-        let vk_script = format!(
-            r#"
-$sig = '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);'
-$k = Add-Type -MemberDefinition $sig -Name 'MediaKey' -Namespace 'Win32' -PassThru
-$k::keybd_event({vk}, 0, 0, [UIntPtr]::Zero)
-$k::keybd_event({vk}, 0, 2, [UIntPtr]::Zero)
-"#
-        );
-        return Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &vk_script])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-    }
-
-    false
+    win_daemon::execute(action, position_ms)
 }
 
 #[cfg(target_os = "macos")]

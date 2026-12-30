@@ -76,6 +76,10 @@ function broadcastPresence(): void {
   for (const ws of bridgeSockets) safeSendWs(ws, payload);
 }
 
+function nowMsHighRes(): number {
+  return performance.timeOrigin + performance.now();
+}
+
 function broadcastLiveState(payload: LiveBridgePayload): void {
   const sseFrame = `event: track\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of sseClients) {
@@ -85,15 +89,16 @@ function broadcastLiveState(payload: LiveBridgePayload): void {
       sseClients.delete(res);
     }
   }
-  const wsMsg = { type: 'track', state: payload, presence: getPresence() };
+  const wsMsg = { type: 'track', state: payload, presence: getPresence(), serverTs: nowMsHighRes() };
   for (const ws of browserSockets) safeSendWs(ws, wsMsg);
 }
 
 function broadcastPositionDelta(positionMs: number, isPlaying: boolean): void {
-  const updatedAt = Date.now();
-  const wsMsg = { type: 'position', positionMs, isPlaying, updatedAt };
+  const serverTs = nowMsHighRes();
+  const updatedAt = Math.round(serverTs);
+  const wsMsg = { type: 'position', positionMs, isPlaying, updatedAt, serverTs };
   for (const ws of browserSockets) safeSendWs(ws, wsMsg);
-  const sseFrame = `event: position\ndata: ${JSON.stringify({ positionMs, isPlaying, updatedAt })}\n\n`;
+  const sseFrame = `event: position\ndata: ${JSON.stringify({ positionMs, isPlaying, updatedAt, serverTs })}\n\n`;
   for (const res of sseClients) {
     try {
       res.write(sseFrame);
@@ -676,7 +681,11 @@ async function start(): Promise<void> {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 64 * 1024,
+    perMessageDeflate: false,
+  });
 
   server.on('upgrade', (req, socket, head) => {
     let pathname = '';
@@ -707,6 +716,9 @@ async function start(): Promise<void> {
       }
     }
 
+    if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req, role);
     });
@@ -732,7 +744,7 @@ async function start(): Promise<void> {
       browserSockets.add(ws);
     }
 
-    safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence() });
+    safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence(), serverTs: nowMsHighRes() });
     broadcastPresence();
 
     ws.on('message', (raw) => {
@@ -746,7 +758,13 @@ async function start(): Promise<void> {
 
       const type = typeof msg.type === 'string' ? msg.type : '';
       if (type === 'ping') {
-        safeSendWs(ws, { type: 'pong', ts: Date.now() });
+        const serverTs = nowMsHighRes();
+        safeSendWs(ws, {
+          type: 'pong',
+          clientTs: typeof msg.clientTs === 'number' ? msg.clientTs : null,
+          serverTs,
+          ts: Math.round(serverTs),
+        });
         return;
       }
 
@@ -754,7 +772,7 @@ async function start(): Promise<void> {
         if (role === 'browser') {
           for (const b of bridgeSockets) safeSendWs(b, { type: 'request_sync', ts: Date.now() });
         }
-        safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence() });
+        safeSendWs(ws, { type: 'state', state: liveState, presence: getPresence(), serverTs: nowMsHighRes() });
         return;
       }
 

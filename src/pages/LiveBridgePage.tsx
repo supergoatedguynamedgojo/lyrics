@@ -70,11 +70,40 @@ export function LiveBridgePage({
   const runCommand = `.\\lyricframe-bridge.exe`;
   const remoteCommand = `.\\lyricframe-bridge.exe --remote ${origin}`;
 
-  // 2-way realtime WebSocket connection (/ws/live?role=browser)
+  // 2-way realtime WebSocket connection (/ws/live?role=browser) with NTP-style sub-ms clock sync
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
+    const burstTimers: ReturnType<typeof setTimeout>[] = [];
     let attempt = 0;
+
+    // Sliding window of RTT/offset samples; always trust lowest RTT to reject OS jitter
+    const samples: { rtt: number; offset: number; at: number }[] = [];
+    let clockOffsetMs = 0;
+    let hasClockSync = false;
+
+    const nowHighRes = () => performance.timeOrigin + performance.now();
+
+    const compensatePosition = (
+      posMs: number,
+      isPlaying: boolean,
+      serverTs?: number
+    ): number => {
+      if (!isPlaying || typeof serverTs !== 'number' || !hasClockSync) {
+        return posMs;
+      }
+      const serverNow = nowHighRes() + clockOffsetMs;
+      const transitMs = Math.max(0, Math.min(250, serverNow - serverTs));
+      return posMs + transitMs;
+    };
+
+    const sendPing = () => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping', clientTs: nowHighRes() }));
+      }
+    };
 
     const sendCommand = (action: LiveBridgeCommandAction, positionMs?: number) => {
       const ws = wsRef.current;
@@ -110,20 +139,50 @@ export function LiveBridgePage({
           attempt = 0;
           setConnState('connected');
           ws.send(JSON.stringify({ type: 'request_sync' }));
+
+          // Burst 4 rapid clock probes to lock onto minimum-RTT offset immediately
+          sendPing();
+          for (const delay of [50, 120, 240]) {
+            burstTimers.push(setTimeout(sendPing, delay));
+          }
+          if (pingInterval) clearInterval(pingInterval);
+          pingInterval = setInterval(sendPing, 4000);
         };
 
         ws.onmessage = (evt) => {
           try {
+            const recvAt = nowHighRes();
             const data = JSON.parse(String(evt.data)) as {
               type?: string;
               state?: LiveBridgePayload;
               presence?: LiveBridgePresence;
               positionMs?: number;
               isPlaying?: boolean;
+              serverTs?: number;
+              clientTs?: number;
               bridgeConnected?: boolean;
               bridgeCount?: number;
               viewerCount?: number;
             };
+
+            if (data.type === 'pong') {
+              if (typeof data.clientTs === 'number' && typeof data.serverTs === 'number') {
+                const rtt = Math.max(0, recvAt - data.clientTs);
+                const offset = data.serverTs - (data.clientTs + rtt * 0.5);
+                samples.push({ rtt, offset, at: recvAt });
+                const cutoff = recvAt - 20_000;
+                while (samples.length > 12 || (samples.length > 1 && samples[0].at < cutoff)) {
+                  samples.shift();
+                }
+                let best = samples[0];
+                for (let i = 1; i < samples.length; i++) {
+                  if (samples[i].rtt < best.rtt) best = samples[i];
+                }
+                clockOffsetMs = best.offset;
+                hasClockSync = true;
+              }
+              return;
+            }
 
             if (data.type === 'presence') {
               const p: LiveBridgePresence = {
@@ -142,12 +201,20 @@ export function LiveBridgePage({
             }
 
             if ((data.type === 'state' || data.type === 'track') && data.state) {
-              onStateReceived(data.state);
+              const ts = data.state.serverTs ?? data.serverTs;
+              const rawPos = data.state.positionMs ?? 0;
+              const adjustedPos = compensatePosition(rawPos, Boolean(data.state.isPlaying), ts);
+              onStateReceived({ ...data.state, positionMs: adjustedPos });
               return;
             }
 
             if (data.type === 'position' && typeof data.positionMs === 'number') {
-              onPositionSync(data.positionMs, Boolean(data.isPlaying));
+              const adjustedPos = compensatePosition(
+                data.positionMs,
+                Boolean(data.isPlaying),
+                data.serverTs
+              );
+              onPositionSync(adjustedPos, Boolean(data.isPlaying));
             }
           } catch {
             // ignore malformed frame
@@ -160,15 +227,19 @@ export function LiveBridgePage({
 
         ws.onclose = () => {
           wsRef.current = null;
+          if (pingInterval) {
+            clearInterval(pingInterval);
+            pingInterval = null;
+          }
           if (closed) return;
           setConnState('reconnecting');
-          const delay = Math.min(8000, 900 * Math.pow(1.6, attempt));
+          const delay = Math.min(5000, 300 * Math.pow(1.6, attempt));
           attempt += 1;
           reconnectTimer = setTimeout(connectWs, delay);
         };
       } catch {
         setConnState('reconnecting');
-        reconnectTimer = setTimeout(connectWs, 2000);
+        reconnectTimer = setTimeout(connectWs, 1200);
       }
     };
 
@@ -178,6 +249,8 @@ export function LiveBridgePage({
       closed = true;
       onRegisterCommandSender(null);
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingInterval) clearInterval(pingInterval);
+      for (const t of burstTimers) clearTimeout(t);
       try {
         wsRef.current?.close();
       } catch {

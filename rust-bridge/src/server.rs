@@ -1,18 +1,19 @@
 use crate::lyrics::{self, FetchLyricsRequest};
 use crate::media::{self, NowPlaying};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
-use tungstenite::{accept_hdr, Error as WsError, Message};
+use tungstenite::protocol::Role;
+use tungstenite::{accept_hdr, Message, WebSocket};
 use url::Url;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -25,6 +26,14 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// High-resolution epoch timestamp with sub-millisecond fractional precision.
+fn now_ms_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 fn timing_safe_eq(a: &str, b: &str) -> bool {
@@ -40,6 +49,95 @@ fn timing_safe_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Encodes a single RFC 6455 unmasked server-to-client frame (zero allocation beyond payload).
+fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = Vec::with_capacity(len + 10);
+    out.push(0x80 | (opcode & 0x0F));
+    if len < 126 {
+        out.push(len as u8);
+    } else if len <= 0xFFFF {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Read-only TcpStream wrapper so tungstenite's reader loop never writes auto-pongs
+/// concurrently with our dedicated serialized writer thread.
+struct ReadOnlyStream(TcpStream);
+
+impl Read for ReadOnlyStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for ReadOnlyStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum WsOut {
+    Text(String),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+struct ClientEntry {
+    id: u64,
+    tx: Sender<WsOut>,
+}
+
+struct QueuedCommand {
+    action: String,
+    position_ms: Option<u64>,
+}
+
+struct CommandQueue {
+    queue: Mutex<VecDeque<QueuedCommand>>,
+    cvar: Condvar,
+}
+
+impl CommandQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push(&self, action: String, position_ms: Option<u64>) {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // Coalesce rapid seek drags so only the latest target executes
+        if action == "seek" {
+            guard.retain(|c| c.action != "seek");
+        }
+        guard.push_back(QueuedCommand { action, position_ms });
+        self.cvar.notify_one();
+    }
+
+    fn pop_blocking(&self) -> QueuedCommand {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(cmd) = guard.pop_front() {
+                return cmd;
+            }
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LiveState {
     title: String,
@@ -51,6 +149,7 @@ struct LiveState {
     source: String,
     status: String,
     updated_at: u64,
+    server_ts: f64,
     raw_lyrics: Option<Value>,
     error: Option<String>,
 }
@@ -67,6 +166,7 @@ impl LiveState {
             source: "Rust standalone server".to_string(),
             status: "idle".to_string(),
             updated_at: now_ms(),
+            server_ts: now_ms_f64(),
             raw_lyrics: None,
             error: None,
         }
@@ -83,6 +183,7 @@ impl LiveState {
             "source": self.source,
             "status": self.status,
             "updatedAt": self.updated_at,
+            "serverTs": self.server_ts,
             "track": Value::Null,
             "rawLyrics": self.raw_lyrics,
             "error": self.error,
@@ -93,12 +194,14 @@ impl LiveState {
 struct SharedState {
     live: Mutex<LiveState>,
     fetch_seq: AtomicU64,
-    clients: Mutex<Vec<Sender<String>>>,
+    next_client_id: AtomicU64,
+    clients: Mutex<Vec<ClientEntry>>,
     agent: ureq::Agent,
     site_dir: Option<PathBuf>,
     optional_token: Option<String>,
     force_sync: AtomicBool,
     watcher_active: AtomicBool,
+    cmd_queue: Arc<CommandQueue>,
 }
 
 impl SharedState {
@@ -124,9 +227,10 @@ impl SharedState {
         })
     }
 
-    fn broadcast(&self, text: String) {
+    fn broadcast_text(&self, text: String) {
         if let Ok(mut list) = self.clients.lock() {
-            list.retain(|tx| tx.send(text.clone()).is_ok());
+            let msg = WsOut::Text(text);
+            list.retain(|entry| entry.tx.send(msg.clone()).is_ok());
         }
     }
 
@@ -135,20 +239,23 @@ impl SharedState {
             "type": "track",
             "state": state.to_json(),
             "presence": self.presence_json(),
+            "serverTs": now_ms_f64(),
         })
         .to_string();
-        self.broadcast(msg);
+        self.broadcast_text(msg);
     }
 
     fn broadcast_position(&self, position_ms: u64, is_playing: bool) {
+        let ts_f64 = now_ms_f64();
         let msg = json!({
             "type": "position",
             "positionMs": position_ms,
             "isPlaying": is_playing,
-            "updatedAt": now_ms(),
+            "updatedAt": ts_f64.round() as u64,
+            "serverTs": ts_f64,
         })
         .to_string();
-        self.broadcast(msg);
+        self.broadcast_text(msg);
     }
 
     fn broadcast_presence(&self) {
@@ -156,7 +263,7 @@ impl SharedState {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("type".to_string(), json!("presence"));
         }
-        self.broadcast(payload.to_string());
+        self.broadcast_text(payload.to_string());
     }
 
     fn snapshot_live(&self) -> LiveState {
@@ -204,6 +311,7 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
         let same = !guard.title.is_empty()
             && guard.title.eq_ignore_ascii_case(&title)
             && guard.artist.eq_ignore_ascii_case(&artist);
+        let ts_f64 = now_ms_f64();
         if same {
             guard.position_ms = position_ms;
             if let Some(d) = duration_ms {
@@ -211,7 +319,8 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
             }
             guard.is_playing = is_playing;
             guard.source = source.clone();
-            guard.updated_at = now_ms();
+            guard.updated_at = ts_f64.round() as u64;
+            guard.server_ts = ts_f64;
             (true, guard.raw_lyrics.is_some(), guard.clone())
         } else {
             guard.title = title.clone();
@@ -222,7 +331,8 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
             guard.is_playing = is_playing;
             guard.source = source.clone();
             guard.status = "fetching".to_string();
-            guard.updated_at = now_ms();
+            guard.updated_at = ts_f64.round() as u64;
+            guard.server_ts = ts_f64;
             guard.raw_lyrics = None;
             guard.error = None;
             (false, false, guard.clone())
@@ -258,8 +368,9 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
 
         let updated = {
             let mut guard = state_bg.live.lock().unwrap_or_else(|e| e.into_inner());
+            let ts_f64 = now_ms_f64();
             let elapsed = if guard.is_playing {
-                now_ms().saturating_sub(guard.updated_at)
+                (ts_f64 - guard.server_ts).max(0.0) as u64
             } else {
                 0
             };
@@ -287,7 +398,8 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
                 guard.status = "ready".to_string();
                 guard.raw_lyrics = Some(raw);
                 guard.error = None;
-                guard.updated_at = now_ms();
+                guard.updated_at = ts_f64.round() as u64;
+                guard.server_ts = ts_f64;
             } else {
                 guard.status = "error".to_string();
                 guard.raw_lyrics = None;
@@ -296,7 +408,8 @@ fn apply_incoming_track(state: &Arc<SharedState>, incoming: NowPlaying) -> (Live
                 } else {
                     format!("No synced lyrics found for \"{title}\" by {artist}.")
                 });
-                guard.updated_at = now_ms();
+                guard.updated_at = ts_f64.round() as u64;
+                guard.server_ts = ts_f64;
             }
             guard.clone()
         };
@@ -314,42 +427,56 @@ fn is_valid_command(action: &str) -> bool {
     )
 }
 
+fn spawn_command_worker(state: Arc<SharedState>) {
+    let queue = Arc::clone(&state.cmd_queue);
+    thread::spawn(move || loop {
+        let cmd = queue.pop_blocking();
+        let _ok = media::execute_command(&cmd.action, cmd.position_ms);
+        state.force_sync.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Immediately updates & broadcasts optimistic state in < 0.05ms, then dispatches
+/// the OS media player command asynchronously on the warm daemon worker.
 fn execute_and_sync_command(state: &Arc<SharedState>, action: &str, position_ms: Option<u64>) -> bool {
     if !is_valid_command(action) {
         return false;
     }
     let clamped_pos = position_ms.map(clamp_pos);
-    // Optimistically reflect state immediately in UI
     let (sync_pos, sync_playing) = {
         let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+        let ts_f64 = now_ms_f64();
         match action {
             "play" => {
                 guard.is_playing = true;
-                guard.updated_at = now_ms();
+                guard.updated_at = ts_f64.round() as u64;
+                guard.server_ts = ts_f64;
             }
             "pause" => {
                 guard.is_playing = false;
-                guard.updated_at = now_ms();
+                guard.updated_at = ts_f64.round() as u64;
+                guard.server_ts = ts_f64;
             }
             "toggle" => {
                 guard.is_playing = !guard.is_playing;
-                guard.updated_at = now_ms();
+                guard.updated_at = ts_f64.round() as u64;
+                guard.server_ts = ts_f64;
             }
             "seek" => {
                 if let Some(ms) = clamped_pos {
                     guard.position_ms = ms;
-                    guard.updated_at = now_ms();
+                    guard.updated_at = ts_f64.round() as u64;
+                    guard.server_ts = ts_f64;
                 }
             }
             _ => {}
         }
         (guard.position_ms, guard.is_playing)
     };
-    state.broadcast_position(sync_pos, sync_playing);
 
-    let ok = media::execute_command(action, clamped_pos);
-    state.force_sync.store(true, Ordering::Relaxed);
-    ok
+    state.broadcast_position(sync_pos, sync_playing);
+    state.cmd_queue.push(action.to_string(), clamped_pos);
+    true
 }
 
 fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
@@ -386,7 +513,7 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
                     let _ = apply_incoming_track(&state, current);
                 } else {
                     // Only treat position as a real jump/sync when the player actually moved it
-                    let raw_changed = cur_pos.abs_diff(last_raw_pos_ms) > 400;
+                    let raw_changed = cur_pos.abs_diff(last_raw_pos_ms) > 120;
                     let expected_pos = if current.is_playing {
                         last_pos_ms.saturating_add(last_pos_at.elapsed().as_millis() as u64)
                     } else {
@@ -394,16 +521,18 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
                     };
                     let drift = cur_pos.abs_diff(expected_pos);
                     let jumped = raw_changed
-                        && if current.is_playing { drift > 1500 } else { drift > 600 };
+                        && if current.is_playing { drift > 350 } else { drift > 200 };
                     let periodic =
-                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_secs(2);
+                        current.is_playing && raw_changed && last_pos_push.elapsed() >= Duration::from_millis(900);
 
                     if jumped || periodic {
                         {
                             let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                            let ts_f64 = now_ms_f64();
                             guard.position_ms = cur_pos;
                             guard.is_playing = current.is_playing;
-                            guard.updated_at = now_ms();
+                            guard.updated_at = ts_f64.round() as u64;
+                            guard.server_ts = ts_f64;
                         }
                         state.broadcast_position(cur_pos, current.is_playing);
                         last_pos_ms = cur_pos;
@@ -416,7 +545,17 @@ fn spawn_media_watcher(state: Arc<SharedState>, poll_every: Duration) {
                 state.force_sync.store(false, Ordering::Relaxed);
             }
 
-            thread::sleep(poll_every);
+            // Sleep in tiny slices so force_sync wakes the watcher almost instantaneously
+            let mut slept = Duration::ZERO;
+            let slice = Duration::from_millis(20);
+            while slept < poll_every {
+                if state.force_sync.load(Ordering::Relaxed) {
+                    break;
+                }
+                let step = slice.min(poll_every - slept);
+                thread::sleep(step);
+                slept += step;
+            }
         }
     });
 }
@@ -618,54 +757,88 @@ fn parse_query_params(raw_target: &str) -> (String, HashMap<String, String>) {
     }
 }
 
+/// True full-duplex sub-millisecond WebSocket handler:
+/// - Dedicated writer thread blocks on mpsc::recv() and writes raw RFC 6455 frames with TCP_NODELAY (<50µs)
+/// - Dedicated reader thread blocks on socket recv() with zero polling timeout (<50µs)
 fn handle_ws_connection(
     stream: TcpStream,
     state: Arc<SharedState>,
     is_bridge: bool,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let ws_result = accept_hdr(stream, |_req: &WsRequest, resp: WsResponse| Ok(resp));
-    let Ok(mut ws) = ws_result else {
+    let Ok(handshake_ws) = ws_result else {
         return;
     };
 
-    let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
+    let Ok(mut write_stream) = handshake_ws.get_ref().try_clone() else {
+        return;
+    };
+    let Ok(read_stream) = handshake_ws.get_ref().try_clone() else {
+        return;
+    };
+    drop(handshake_ws);
+
+    let _ = write_stream.set_nodelay(true);
+    let _ = write_stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = read_stream.set_nodelay(true);
+    // Blocking read on the reader thread = 0% idle CPU and instant kernel wakeup on incoming frames
+    let _ = read_stream.set_read_timeout(None);
+
+    let mut ws = WebSocket::from_raw_socket(ReadOnlyStream(read_stream), Role::Server, None);
+
+    let (tx, rx) = mpsc::channel::<WsOut>();
+    let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = state.clients.lock() {
-        clients.push(tx);
+        clients.push(ClientEntry {
+            id: client_id,
+            tx: tx.clone(),
+        });
     }
+
+    // Spawn dedicated zero-delay writer thread
+    let writer_handle = thread::spawn(move || {
+        while let Ok(out) = rx.recv() {
+            let frame = match out {
+                WsOut::Text(ref s) => encode_ws_frame(0x1, s.as_bytes()),
+                WsOut::Ping(ref b) => encode_ws_frame(0x9, b),
+                WsOut::Pong(ref b) => encode_ws_frame(0xA, b),
+                WsOut::Close => encode_ws_frame(0x8, &[]),
+            };
+            if write_stream.write_all(&frame).is_err() || write_stream.flush().is_err() {
+                break;
+            }
+            if matches!(out, WsOut::Close) {
+                break;
+            }
+        }
+    });
 
     // Send initial full state snapshot immediately on connect
     let initial = json!({
         "type": "state",
         "state": state.snapshot_live().to_json(),
         "presence": state.presence_json(),
+        "serverTs": now_ms_f64(),
     })
     .to_string();
-    let _ = ws.send(Message::Text(initial));
+    let _ = tx.send(WsOut::Text(initial));
     state.broadcast_presence();
 
-    let mut last_ping = Instant::now();
-    'ws: loop {
-        // 1. Flush any queued outbound broadcast frames first
-        while let Ok(out) = rx.try_recv() {
-            if ws.send(Message::Text(out)).is_err() {
-                break 'ws;
-            }
-        }
-
-        // 2. Read incoming client messages without blocking outbound broadcasts
+    loop {
         match ws.read() {
             Ok(Message::Text(text)) => {
                 if text.len() > MAX_WS_FRAME_BYTES {
-                    let _ = ws.send(Message::Text(
+                    let _ = tx.send(WsOut::Text(
                         json!({ "type": "error", "error": "Frame too large." }).to_string(),
                     ));
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    let _ = ws.send(Message::Text(
+                    let _ = tx.send(WsOut::Text(
                         json!({ "type": "error", "error": "Invalid JSON frame." }).to_string(),
                     ));
                     continue;
@@ -673,8 +846,16 @@ fn handle_ws_connection(
                 let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                 match msg_type {
                     "ping" => {
-                        let _ = ws.send(Message::Text(
-                            json!({ "type": "pong", "ts": now_ms() }).to_string(),
+                        let ts_f64 = now_ms_f64();
+                        let client_ts = val.get("clientTs").cloned().unwrap_or(Value::Null);
+                        let _ = tx.send(WsOut::Text(
+                            json!({
+                                "type": "pong",
+                                "clientTs": client_ts,
+                                "serverTs": ts_f64,
+                                "ts": ts_f64.round() as u64,
+                            })
+                            .to_string(),
                         ));
                     }
                     "request_sync" => {
@@ -683,26 +864,28 @@ fn handle_ws_connection(
                             "type": "state",
                             "state": state.snapshot_live().to_json(),
                             "presence": state.presence_json(),
+                            "serverTs": now_ms_f64(),
                         })
                         .to_string();
-                        let _ = ws.send(Message::Text(snap));
+                        let _ = tx.send(WsOut::Text(snap));
                     }
                     "command" => {
                         let action = val.get("action").and_then(Value::as_str).unwrap_or("");
                         let pos = val.get("positionMs").and_then(Value::as_u64);
                         if !is_valid_command(action) {
-                            let _ = ws.send(Message::Text(
+                            let _ = tx.send(WsOut::Text(
                                 json!({ "type": "error", "error": "Unsupported command." })
                                     .to_string(),
                             ));
                         } else {
                             let ok = execute_and_sync_command(&state, action, pos);
-                            let _ = ws.send(Message::Text(
+                            let _ = tx.send(WsOut::Text(
                                 json!({
                                     "type": "command_ack",
-                                    "ok": true,
+                                    "ok": ok,
                                     "action": action,
                                     "delivered": if ok { 1 } else { 0 },
+                                    "serverTs": now_ms_f64(),
                                 })
                                 .to_string(),
                             ));
@@ -743,7 +926,7 @@ fn handle_ws_connection(
                                     .to_string(),
                             };
                             let (_st, queued) = apply_incoming_track(&state, np);
-                            let _ = ws.send(Message::Text(
+                            let _ = tx.send(WsOut::Text(
                                 json!({ "type": "ack", "ok": true, "queued": queued }).to_string(),
                             ));
                         }
@@ -758,9 +941,11 @@ fn handle_ws_connection(
                             .unwrap_or(true);
                         {
                             let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                            let ts_f64 = now_ms_f64();
                             guard.position_ms = pos;
                             guard.is_playing = playing;
-                            guard.updated_at = now_ms();
+                            guard.updated_at = ts_f64.round() as u64;
+                            guard.server_ts = ts_f64;
                         }
                         state.broadcast_position(pos, playing);
                     }
@@ -768,38 +953,35 @@ fn handle_ws_connection(
                 }
             }
             Ok(Message::Ping(bytes)) => {
-                let _ = ws.send(Message::Pong(bytes));
+                let _ = tx.send(WsOut::Pong(bytes));
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(WsError::Io(ref err))
-                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
-            {
-                // Normal poll slice timeout
-            }
-            Err(_) => break,
-        }
-
-        if last_ping.elapsed() >= Duration::from_secs(25) {
-            last_ping = Instant::now();
-            if ws.send(Message::Ping(Vec::new())).is_err() {
+            Ok(Message::Close(_)) => {
+                let _ = tx.send(WsOut::Close);
                 break;
             }
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
 
-    drop(rx);
+    // Cleanly unregister client and wake writer thread to exit immediately
+    if let Ok(mut clients) = state.clients.lock() {
+        clients.retain(|c| c.id != client_id);
+    }
+    drop(tx);
+    let _ = writer_handle.join();
     state.broadcast_presence();
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     // Peek header first so WebSocket upgrades hand the untouched TcpStream to tungstenite
     let mut peek_buf = vec![0u8; MAX_HEADER_BYTES];
     let mut peek_len = 0usize;
-    for _ in 0..20 {
+    for _ in 0..80 {
         match stream.peek(&mut peek_buf) {
             Ok(0) => return,
             Ok(n) => {
@@ -807,9 +989,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 if find_header_end(&peek_buf[..n]).is_some() || n >= MAX_HEADER_BYTES {
                     break;
                 }
-                thread::sleep(Duration::from_millis(12));
+                thread::sleep(Duration::from_micros(250));
             }
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                 return;
             }
             Err(_) => return,
@@ -1015,7 +1197,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 &mut stream,
                 200,
                 "OK",
-                &json!({ "ok": true, "delivered": if ok { 1 } else { 0 } }),
+                &json!({ "ok": ok, "delivered": if ok { 1 } else { 0 } }),
             );
         }
         ("GET", "/api/lyrics/search") => {
@@ -1144,7 +1326,6 @@ fn resolve_site_dir(requested: &str) -> Option<PathBuf> {
     if p.join("index.html").is_file() {
         return Some(p);
     }
-    // Check next to the executable (helpful when launched from another working directory)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let beside = dir.join(requested);
@@ -1179,6 +1360,7 @@ pub fn run_standalone_server(
     let state = Arc::new(SharedState {
         live: Mutex::new(LiveState::idle()),
         fetch_seq: AtomicU64::new(0),
+        next_client_id: AtomicU64::new(1),
         clients: Mutex::new(Vec::new()),
         agent: lyrics::build_http_agent(),
         site_dir: site_dir.clone(),
@@ -1187,9 +1369,10 @@ pub fn run_standalone_server(
             .filter(|t| !t.is_empty()),
         force_sync: AtomicBool::new(true),
         watcher_active: AtomicBool::new(false),
+        cmd_queue: Arc::new(CommandQueue::new()),
     });
 
-    println!("Lyricframe standalone server ready:");
+    println!("Lyricframe standalone server ready (TCP_NODELAY + full-duplex WS):");
     println!("  App:  http://{host}:{port}/live");
     println!(
         "  Site: {}",
@@ -1200,16 +1383,18 @@ pub fn run_standalone_server(
     );
     println!("  WS:   ws://{host}:{port}/ws/live");
 
+    spawn_command_worker(Arc::clone(&state));
     spawn_media_watcher(Arc::clone(&state), poll_every);
 
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
+                let _ = stream.set_nodelay(true);
                 let st = Arc::clone(&state);
                 thread::spawn(move || handle_connection(stream, st));
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }

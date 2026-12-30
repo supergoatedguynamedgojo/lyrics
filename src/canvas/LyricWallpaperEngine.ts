@@ -854,7 +854,8 @@ export class LyricWallpaperEngine {
     dt: number,
     family: string,
     w: number,
-    h: number
+    h: number,
+    hidePlayer = false
   ): void {
     const isNarrow = w < 760;
     const coverSize = isNarrow
@@ -864,90 +865,121 @@ export class LyricWallpaperEngine {
     const coverX = isNarrow ? (w - coverSize) * 0.5 : Math.max(48, w * 0.14);
     const coverY = isNarrow ? 116 : h * 0.46 - coverSize * 0.54;
 
-    // 1. Floating Rounded Album Cover Card on Left
-    ctx.save();
-    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * 0.018);
-    ctx.translate(coverX + coverSize * 0.5, coverY + coverSize * 0.5);
-    ctx.scale(beatScale, beatScale);
-    ctx.translate(-(coverX + coverSize * 0.5), -(coverY + coverSize * 0.5));
+    if (!hidePlayer) {
+      // 1. Floating Rounded Album Cover Card on Left
+      ctx.save();
+      const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * 0.018);
+      ctx.translate(coverX + coverSize * 0.5, coverY + coverSize * 0.5);
+      ctx.scale(beatScale, beatScale);
+      ctx.translate(-(coverX + coverSize * 0.5), -(coverY + coverSize * 0.5));
 
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-    ctx.shadowBlur = 42;
-    ctx.shadowOffsetY = 18;
-    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-    ctx.fillStyle = '#081226';
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+      ctx.shadowBlur = 42;
+      ctx.shadowOffsetY = 18;
+      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
+      ctx.fillStyle = '#081226';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
 
-    ctx.save();
-    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-    ctx.clip();
-    if (this.coverImage) {
-      ctx.drawImage(this.coverImage, coverX, coverY, coverSize, coverSize);
-    } else if (this.blurredCover) {
-      ctx.drawImage(this.blurredCover, coverX, coverY, coverSize, coverSize);
-      // Clean vinyl artwork emblem fallback
-      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+      ctx.save();
+      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
+      ctx.clip();
+      if (this.coverImage) {
+        ctx.drawImage(this.coverImage, coverX, coverY, coverSize, coverSize);
+      } else if (this.blurredCover) {
+        ctx.drawImage(this.blurredCover, coverX, coverY, coverSize, coverSize);
+        // Clean vinyl artwork emblem fallback
+        ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(coverX + coverSize * 0.5, coverY + coverSize * 0.5, coverSize * 0.28, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Subtle crisp glass rim around album cover
+      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
       ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(coverX + coverSize * 0.5, coverY + coverSize * 0.5, coverSize * 0.28, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
+
+      // Track title, artist & hairline progress bar right beneath the cover
+      const metaY = coverY + coverSize + 26;
+      const cx = coverX + coverSize * 0.5;
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = `700 ${Math.max(16, Math.round(coverSize * 0.068))}px ${family}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(track.title, cx, metaY, coverSize);
+
+      ctx.font = `500 ${Math.max(12, Math.round(coverSize * 0.048))}px "Plus Jakarta Sans", system-ui, sans-serif`;
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
+      ctx.fillText(track.artist, cx, metaY + 20, coverSize);
+
+      // Hairline scrubber bar
+      const barY = metaY + 38;
+      const safeDur = Math.max(1000, track.durationMs);
+      const pct = Math.max(0, Math.min(1, adjustedMs / safeDur));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+      drawRoundedRect(ctx, coverX, barY, coverSize, 3, 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      drawRoundedRect(ctx, coverX, barY, Math.max(3, coverSize * pct), 3, 2);
+      ctx.fill();
+
+      ctx.font = '500 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.6)';
+      ctx.textAlign = 'left';
+      ctx.fillText(formatTimeMs(adjustedMs), coverX, barY + 18);
+      ctx.textAlign = 'right';
+      ctx.fillText(`-${formatTimeMs(Math.max(0, safeDur - adjustedMs))}`, coverX + coverSize, barY + 18);
+      ctx.restore();
     }
-    ctx.restore();
 
-    // Subtle crisp glass rim around album cover
-    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.restore();
-
-    // Track title, artist & hairline progress bar right beneath the cover
-    const metaY = coverY + coverSize + 26;
-    const cx = coverX + coverSize * 0.5;
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.font = `700 ${Math.max(16, Math.round(coverSize * 0.068))}px ${family}`;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillText(track.title, cx, metaY, coverSize);
-
-    ctx.font = `500 ${Math.max(12, Math.round(coverSize * 0.048))}px "Plus Jakarta Sans", system-ui, sans-serif`;
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
-    ctx.fillText(track.artist, cx, metaY + 20, coverSize);
-
-    // Hairline scrubber bar
-    const barY = metaY + 38;
-    const safeDur = Math.max(1000, track.durationMs);
-    const pct = Math.max(0, Math.min(1, adjustedMs / safeDur));
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
-    drawRoundedRect(ctx, coverX, barY, coverSize, 3, 2);
-    ctx.fill();
-    ctx.fillStyle = '#FFFFFF';
-    drawRoundedRect(ctx, coverX, barY, Math.max(3, coverSize * pct), 3, 2);
-    ctx.fill();
-
-    ctx.font = '500 11px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(203, 213, 225, 0.6)';
-    ctx.textAlign = 'left';
-    ctx.fillText(formatTimeMs(adjustedMs), coverX, barY + 18);
-    ctx.textAlign = 'right';
-    ctx.fillText(`-${formatTimeMs(Math.max(0, safeDur - adjustedMs))}`, coverX + coverSize, barY + 18);
-    ctx.restore();
-
-    // 2. Vertically Scrolling Synced Lyrics Column on Right (with optical depth blur!)
+    // 2. Vertically Scrolling Synced Lyrics Column (full-width centered when player is hidden in Wallpaper Mode)
     const targetIdx = Math.max(0, activeIndex);
     this.auraScrollY += (targetIdx - this.auraScrollY) * Math.min(1, dt * 6.5);
 
-    const listX = isNarrow ? 28 : coverX + coverSize + Math.max(54, w * 0.065);
-    const maxListW = isNarrow ? w - 56 : Math.max(260, w - listX - Math.max(48, w * 0.08));
-    const anchorY = isNarrow ? coverY + coverSize + 135 : h * 0.45;
-    const rowStep = isNarrow ? 44 : Math.max(48, Math.min(64, h * 0.072));
-    const activeFont = isNarrow ? 22 : Math.max(24, Math.min(34, h * 0.038));
+    const listX = hidePlayer
+      ? w * 0.5
+      : isNarrow
+        ? 28
+        : coverX + coverSize + Math.max(54, w * 0.065);
+    const maxListW = hidePlayer
+      ? Math.max(260, w * 0.82)
+      : isNarrow
+        ? w - 56
+        : Math.max(260, w - listX - Math.max(48, w * 0.08));
+    const anchorY = hidePlayer
+      ? h * 0.48
+      : isNarrow
+        ? coverY + coverSize + 135
+        : h * 0.45;
+    const rowStep = hidePlayer
+      ? Math.max(56, Math.min(78, h * 0.088))
+      : isNarrow
+        ? 44
+        : Math.max(48, Math.min(64, h * 0.072));
+    const activeFont = hidePlayer
+      ? Math.max(28, Math.min(48, h * 0.054))
+      : isNarrow
+        ? 22
+        : Math.max(24, Math.min(34, h * 0.038));
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(listX - 24, isNarrow ? coverY + coverSize + 86 : 72, maxListW + 48, isNarrow ? h - (coverY + coverSize + 190) : h - 180);
+    if (hidePlayer) {
+      ctx.rect(0, 40, w, h - 80);
+    } else {
+      ctx.rect(
+        listX - 24,
+        isNarrow ? coverY + coverSize + 86 : 72,
+        maxListW + 48,
+        isNarrow ? h - (coverY + coverSize + 190) : h - 180
+      );
+    }
     ctx.clip();
 
     for (let i = 0; i < track.lines.length; i++) {
@@ -975,7 +1007,7 @@ export class LyricWallpaperEngine {
         ctx.filter = `blur(${blurPx.toFixed(2)}px)`;
       }
       ctx.globalAlpha = alpha;
-      ctx.textAlign = 'left';
+      ctx.textAlign = hidePlayer ? 'center' : 'left';
       this.setFont(
         ctx,
         family,
@@ -996,7 +1028,8 @@ export class LyricWallpaperEngine {
         const tw = Math.min(maxListW, ctx.measureText(line.text).width);
         ctx.fillStyle = this.coverTheme.softHex;
         ctx.globalAlpha = 0.72;
-        ctx.fillRect(listX, y + 10, tw * lPct, 2);
+        const barLeft = hidePlayer ? listX - tw * 0.5 : listX;
+        ctx.fillRect(barLeft, y + 10, tw * lPct, 2);
       }
 
       if (this.supportsFilter) {
@@ -1105,7 +1138,8 @@ export class LyricWallpaperEngine {
     settings: VisualSettings,
     beatEngine: BeatEngine,
     nowSec: number,
-    dtSec: number
+    dtSec: number,
+    hidePlayer = false
   ): AudioMetrics {
     this.resize();
     const dt = Math.min(0.05, Math.max(0.001, dtSec));
@@ -1229,7 +1263,8 @@ export class LyricWallpaperEngine {
             dt,
             family,
             w,
-            h
+            h,
+            hidePlayer
           );
         } else if (settings.layout === 'stars') {
           this.renderConstellationWords(
