@@ -10,6 +10,11 @@ import { findActiveLineState } from '../utils/lyricAnalyzer';
 import { deriveThemeFromTitle, type CoverTheme } from '../utils/coverPalette';
 import { formatTimeMs } from '../utils/lyricsParser';
 import {
+  detectTextDirection,
+  hasArabicScript,
+  resolveFontFamilyForText,
+} from '../utils/rtlAndScript';
+import {
   assignWordRoles,
   computeConstellationEdges,
   computeConstellationPath,
@@ -609,16 +614,29 @@ export class LyricWallpaperEngine {
 
     ctx.save();
     ctx.textAlign = isNarrow ? 'center' : 'left';
-    ctx.font = `700 ${titleSize}px ${family}`;
+    const titleFont = resolveFontFamilyForText(family, track.title);
+    const titleDir = detectTextDirection(track.title, 'auto');
+    if ('direction' in ctx) {
+      (ctx as CanvasRenderingContext2D & { direction: string }).direction = titleDir;
+    }
+    ctx.font = `700 ${titleSize}px ${titleFont}`;
     ctx.fillStyle = '#FFFFFF';
     ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
     ctx.shadowBlur = 12;
     ctx.fillText(track.title, textX, titleY, coverSize);
     ctx.shadowBlur = 0;
 
-    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    const artistFont = resolveFontFamilyForText('"Plus Jakarta Sans", system-ui, sans-serif', track.artist);
+    const artistDir = detectTextDirection(track.artist, 'auto');
+    if ('direction' in ctx) {
+      (ctx as CanvasRenderingContext2D & { direction: string }).direction = artistDir;
+    }
+    ctx.font = `500 ${artistSize}px ${artistFont}`;
     ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
     ctx.fillText(track.artist, textX, artistY, coverSize);
+    if ('direction' in ctx) {
+      (ctx as CanvasRenderingContext2D & { direction: string }).direction = 'ltr';
+    }
 
     let metaBottomY = artistY + 12;
 
@@ -705,11 +723,28 @@ export class LyricWallpaperEngine {
     fontSize: number,
     weight: number,
     italic: boolean,
-    letterSpacing: number
+    letterSpacing: number,
+    text = '',
+    dirOverride: 'auto' | 'ltr' | 'rtl' = 'auto'
   ): void {
-    ctx.font = `${italic ? 'italic ' : ''}${weight} ${fontSize}px ${family}`;
+    const isArabic = text ? hasArabicScript(text) : false;
+    const resolvedFamily = text ? resolveFontFamilyForText(family, text) : family;
+    const useItalic = italic && !isArabic;
+    ctx.font = `${useItalic ? 'italic ' : ''}${weight} ${fontSize}px ${resolvedFamily}`;
     if ('letterSpacing' in ctx) {
-      (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${letterSpacing}px`;
+      (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = isArabic
+        ? '0px'
+        : `${letterSpacing}px`;
+    }
+    if ('direction' in ctx) {
+      const dir = text
+        ? isArabic
+          ? 'rtl'
+          : detectTextDirection(text, dirOverride)
+        : dirOverride === 'rtl'
+          ? 'rtl'
+          : 'ltr';
+      (ctx as CanvasRenderingContext2D & { direction: string }).direction = dir;
     }
   }
 
@@ -717,6 +752,74 @@ export class LyricWallpaperEngine {
     if ('letterSpacing' in ctx) {
       (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '0px';
     }
+    if ('direction' in ctx) {
+      (ctx as CanvasRenderingContext2D & { direction: string }).direction = 'ltr';
+    }
+  }
+
+  /**
+   * Renders optional romanized subtitle and/or translated caption beneath the active lyric.
+   * Honors Unicode BiDi direction and keeps Arabic/Urdu cursive ligatures intact.
+   */
+  private drawLyricCaptions(
+    ctx: CanvasRenderingContext2D,
+    line: LyricLine | undefined,
+    settings: VisualSettings,
+    family: string,
+    anchorX: number,
+    startY: number,
+    maxWidth: number,
+    align: 'center' | 'left' | 'right',
+    baseAlpha = 1
+  ): number {
+    if (!line || baseAlpha <= 0.02) return 0;
+    const rows: { text: string; kind: 'romanized' | 'translation' }[] = [];
+    const origTrim = line.text.trim();
+    const romTrim = line.romanized?.trim() ?? '';
+    const trTrim = line.translation?.trim() ?? '';
+
+    if (settings.scriptDisplay === 'both' && romTrim && romTrim !== origTrim) {
+      rows.push({ text: romTrim, kind: 'romanized' });
+    }
+    if (settings.showTranslation && trTrim) {
+      rows.push({ text: trTrim, kind: 'translation' });
+    }
+    if (rows.length === 0) return 0;
+
+    const sizeBase = Math.max(14, Math.min(24, this.height * 0.024));
+    let curY = startY;
+
+    ctx.save();
+    ctx.textAlign = align;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 1;
+
+    for (const row of rows) {
+      const isRom = row.kind === 'romanized';
+      const fontSize = isRom ? Math.max(13, sizeBase * 0.92) : Math.max(14, sizeBase);
+      const dir = isRom ? 'ltr' : detectTextDirection(row.text, settings.textDirection);
+      const resolvedFont = resolveFontFamilyForText(
+        isRom ? '"Plus Jakarta Sans", system-ui, sans-serif' : family,
+        row.text
+      );
+      ctx.font = `${isRom ? 500 : 600} ${fontSize}px ${resolvedFont}`;
+      if ('letterSpacing' in ctx) {
+        (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing =
+          hasArabicScript(row.text) ? '0px' : isRom ? '0.2px' : '0px';
+      }
+      if ('direction' in ctx) {
+        (ctx as CanvasRenderingContext2D & { direction: string }).direction = dir;
+      }
+      ctx.globalAlpha = baseAlpha * (isRom ? 0.78 : 0.9);
+      ctx.fillStyle = isRom ? '#E2E8F0' : '#FFFFFF';
+      ctx.fillText(row.text, anchorX, curY, Math.max(120, maxWidth));
+      curY += fontSize * 1.38;
+    }
+
+    this.clearLetterSpacing(ctx);
+    ctx.restore();
+    return curY - startY;
   }
 
   private drawWipedWordContent(
@@ -762,7 +865,16 @@ export class LyricWallpaperEngine {
     ctx.scale(box.scaleX * totalScale, totalScale);
     ctx.translate(-box.centerX, -box.centerY);
 
-    this.setFont(ctx, family, box.fontSize, box.fontWeight, box.italic, box.letterSpacing);
+    const isArabicWord = hasArabicScript(box.text);
+    this.setFont(
+      ctx,
+      family,
+      box.fontSize,
+      box.fontWeight,
+      box.italic && !isArabicWord,
+      box.letterSpacing,
+      box.text
+    );
     ctx.textAlign = 'left';
 
     // Subtle chromatic aberration fringe ONLY on strongly blurred upcoming words in Lens mode
@@ -808,7 +920,7 @@ export class LyricWallpaperEngine {
       ctx.fill();
       ctx.restore();
 
-      if (!isIntro && syncMode === 'syllable' && box.syllableBoxes.length > 0) {
+      if (!isIntro && syncMode === 'syllable' && !isArabicWord && box.syllableBoxes.length > 0) {
         // Exact syllable-level highlight directly inside the solid Lens badge word (zero bleed)
         for (let si = 0; si < box.syllableBoxes.length; si++) {
           const s = box.syllableBoxes[si];
@@ -849,7 +961,7 @@ export class LyricWallpaperEngine {
           ctx.fillText(box.text, box.x, box.y + liftY);
           ctx.restore();
         }
-      } else if (!isIntro && syncMode === 'word') {
+      } else if (!isIntro && (syncMode === 'word' || (syncMode === 'syllable' && isArabicWord))) {
         // Exact word-level highlight inside the solid Lens badge word
         if (isWordActive) {
           ctx.save();
@@ -1080,7 +1192,7 @@ export class LyricWallpaperEngine {
 
     // Pass B: Sync-tier-faithful highlight pass
     if (!isIntro) {
-      if (syncMode === 'syllable' && box.syllableBoxes.length > 0) {
+      if (syncMode === 'syllable' && !isArabicWord && box.syllableBoxes.length > 0) {
         // EXACT SYLLABLE SYNC: light up ONLY the exact active syllable with zero bleed into neighbors
         const lastSi = box.syllableBoxes.length - 1;
         for (let si = 0; si < box.syllableBoxes.length; si++) {
@@ -1309,7 +1421,7 @@ export class LyricWallpaperEngine {
       const rCtx = raw.getContext('2d');
       if (rCtx) {
         rCtx.scale(scale, scale);
-        this.setFont(rCtx, family, box.fontSize, box.fontWeight, box.italic, box.letterSpacing);
+        this.setFont(rCtx, family, box.fontSize, box.fontWeight, box.italic, box.letterSpacing, box.text);
         rCtx.textAlign = 'left';
         const lensAccentHex = `rgb(${lr}, ${lg}, ${lb})`;
 
@@ -1406,7 +1518,8 @@ export class LyricWallpaperEngine {
   } {
     const baseFKey = Math.max(16, Math.round(baseFont));
     const wKey = Math.max(160, Math.round(maxListW / 16) * 16);
-    const key = `${text}|${family}|${baseFKey}|${wKey}`;
+    const dirKey = hasArabicScript(text) ? 'rtl' : 'ltr';
+    const key = `${text}|${family}|${baseFKey}|${wKey}|${dirKey}`;
     const hit = this.auraLineMipCache.get(key);
     if (hit) {
       this.auraLineMipCache.delete(key);
@@ -1422,7 +1535,7 @@ export class LyricWallpaperEngine {
     const softBlur = 4.0;
     const padX = Math.ceil(softBlur * 2.5 + 12);
     const padY = Math.ceil(softBlur * 2.5 + baseFKey * 0.35);
-    this.setFont(this.ctx, family, baseFKey, 600, false, -baseFKey * 0.025);
+    this.setFont(this.ctx, family, baseFKey, 600, false, -baseFKey * 0.025, text);
     const measuredW = Math.min(wKey, this.ctx.measureText(text).width);
     this.clearLetterSpacing(this.ctx);
 
@@ -1436,7 +1549,7 @@ export class LyricWallpaperEngine {
     const shCtx = sharp.getContext('2d');
     if (shCtx) {
       shCtx.scale(scale, scale);
-      this.setFont(shCtx, family, baseFKey, 600, false, -baseFKey * 0.025);
+      this.setFont(shCtx, family, baseFKey, 600, false, -baseFKey * 0.025, text);
       shCtx.textAlign = 'left';
       shCtx.fillStyle = 'rgba(226, 232, 240, 0.94)';
       shCtx.fillText(text, padX, padY + baseFKey * 0.95, wKey);
@@ -1619,11 +1732,12 @@ export class LyricWallpaperEngine {
     const CANON_FS = 96;
     const softBlur = 5.5;
     const heavyBlur = 13.5;
+    const isArabic = hasArabicScript(text);
     const weight = role === 'boxed' ? 900 : 800;
-    const italic = role === 'boxed';
-    const ls = -CANON_FS * 0.036;
+    const italic = role === 'boxed' && !isArabic;
+    const ls = isArabic ? 0 : -CANON_FS * 0.036;
 
-    this.setFont(this.ctx, family, CANON_FS, weight, italic, ls);
+    this.setFont(this.ctx, family, CANON_FS, weight, italic, ls, text);
     const textW = Math.max(12, this.ctx.measureText(text).width);
     this.clearLetterSpacing(this.ctx);
 
@@ -1639,7 +1753,7 @@ export class LyricWallpaperEngine {
 
     const drawCore = (targetCtx: CanvasRenderingContext2D, caOffset: number) => {
       targetCtx.scale(scale, scale);
-      this.setFont(targetCtx, family, CANON_FS, weight, italic, ls);
+      this.setFont(targetCtx, family, CANON_FS, weight, italic, ls, text);
       targetCtx.textAlign = 'left';
       const accentHex = `rgb(${lr}, ${lg}, ${lb})`;
       const glyphLeft = glyph && role !== 'boxed';
@@ -1905,13 +2019,15 @@ export class LyricWallpaperEngine {
       const drawY = centerY + slot.offsetYRatio * baseFocal;
       const isRowPast = delta < 0;
 
-      let cursorX = centerX - rowTotalW * 0.5;
+      const rowIsRtl =
+        detectTextDirection(row.words[0].line.text, settings.textDirection) === 'rtl';
+      let cursorX = rowIsRtl ? centerX + rowTotalW * 0.5 : centerX - rowTotalW * 0.5;
       for (let wi = 0; wi < row.words.length; wi++) {
         const item = row.words[wi];
         const mip = mips[wi];
         const itemW = itemTotals[wi];
-        const slotCenterX = cursorX + itemW * 0.5;
-        cursorX += itemW + gap;
+        const slotCenterX = rowIsRtl ? cursorX - itemW * 0.5 : cursorX + itemW * 0.5;
+        cursorX += rowIsRtl ? -(itemW + gap) : itemW + gap;
 
         const isWordFocused =
           !isIntro &&
@@ -1986,10 +2102,11 @@ export class LyricWallpaperEngine {
 
         // SHARP FOCAL PATH: Render active word directly at crisp native DPR with exact syllable/word highlight
         const isBoxed = item.role === 'boxed';
+        const isArabicWord = hasArabicScript(item.word.text);
         const weight = isBoxed ? 900 : 800;
-        const italic = isBoxed;
-        const finalLs = -fontSize * 0.036;
-        this.setFont(ctx, family, fontSize, weight, italic, finalLs);
+        const italic = isBoxed && !isArabicWord;
+        const finalLs = isArabicWord ? 0 : -fontSize * 0.036;
+        this.setFont(ctx, family, fontSize, weight, italic, finalLs, item.word.text, settings.textDirection);
         ctx.textAlign = 'left';
         const textW = ctx.measureText(item.word.text).width;
         const glyphSpace = item.glyph ? fontSize * 0.62 : 0;
@@ -2038,7 +2155,7 @@ export class LyricWallpaperEngine {
           ctx.shadowBlur = 0;
 
           const localLeft = -textW * 0.5;
-          if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
+          if (!isIntro && syncMode === 'syllable' && !isArabicWord && item.word.syllables.length > 0) {
             const sWidths = item.word.syllables.map((s) =>
               Math.max(1, ctx.measureText(s.text).width)
             );
@@ -2081,7 +2198,7 @@ export class LyricWallpaperEngine {
               sx += sw;
             }
           } else {
-            if (!isIntro && syncMode === 'word' && isActWord) {
+            if (!isIntro && (syncMode === 'word' || (syncMode === 'syllable' && isArabicWord)) && isActWord) {
               ctx.fillStyle = 'rgba(255, 255, 255, 0.46)';
               drawRoundedRect(
                 ctx,
@@ -2120,7 +2237,7 @@ export class LyricWallpaperEngine {
           }
         } else {
           // Non-boxed commanding focal word (or active word inside a 2-word row)
-          if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
+          if (!isIntro && syncMode === 'syllable' && !isArabicWord && item.word.syllables.length > 0) {
             const sWidths = item.word.syllables.map((s) =>
               Math.max(1, ctx.measureText(s.text).width)
             );
@@ -2188,7 +2305,7 @@ export class LyricWallpaperEngine {
               }
               sx += sw;
             }
-          } else if (!isIntro && syncMode === 'word') {
+          } else if (!isIntro && (syncMode === 'word' || (syncMode === 'syllable' && isArabicWord))) {
             if (wState.state === 'active') {
               ctx.save();
               ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.24)`;
@@ -2250,6 +2367,22 @@ export class LyricWallpaperEngine {
       }
     }
 
+    if (!isIntro) {
+      const captionLineIdx = rows[focusRowIdx]?.words[0]?.lineIndex;
+      const liveCaptionLine =
+        captionLineIdx !== undefined ? track.lines[captionLineIdx] : undefined;
+      this.drawLyricCaptions(
+        ctx,
+        liveCaptionLine,
+        settings,
+        family,
+        centerX,
+        Math.min(h - 68, h * 0.8),
+        w * 0.82,
+        'center'
+      );
+    }
+
     return { hasFrontier, fx, fy, lh };
   }
 
@@ -2303,7 +2436,8 @@ export class LyricWallpaperEngine {
       : Math.max(260, Math.min(posterCard.rightWidth * 0.9, h * 0.66, 620));
 
     // Memoize layout so we run 0 measureText calls/frame while a line plays
-    const sqKey = `${track.id}|${line.index}|${line.text}|${w}x${h}|${Math.round(posterCard.rightWidth)}|${isLensMode ? 1 : 0}|${family}|${settings.manualWordScale.toFixed(2)}`;
+    const isRtlLine = detectTextDirection(line.text, settings.textDirection) === 'rtl';
+    const sqKey = `${track.id}|${line.index}|${line.text}|${w}x${h}|${Math.round(posterCard.rightWidth)}|${isLensMode ? 1 : 0}|${isRtlLine ? 1 : 0}|${family}|${settings.manualWordScale.toFixed(2)}`;
     let layout = this.cachedSquareLayout;
     if (!layout || sqKey !== this.cachedSquareKey) {
       this.cachedSquareKey = sqKey;
@@ -2315,11 +2449,12 @@ export class LyricWallpaperEngine {
         isLensMode,
         settings.manualWordScale,
         (text, fontSize, weight, italic, letterSpacing) => {
-          this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
+          this.setFont(ctx, family, fontSize, weight, italic, letterSpacing, text, settings.textDirection);
           const m = ctx.measureText(text).width;
           this.clearLetterSpacing(ctx);
           return m;
-        }
+        },
+        isRtlLine
       );
       this.cachedSquareLayout = layout;
     }
@@ -2478,6 +2613,18 @@ export class LyricWallpaperEngine {
     }
 
     ctx.restore();
+    if (!isIntro) {
+      this.drawLyricCaptions(
+        ctx,
+        line,
+        settings,
+        family,
+        centerX,
+        Math.min(h - 68, centerY + boxSize * 0.44 + 28),
+        posterCard.isNarrow ? w * 0.86 : posterCard.rightWidth * 0.92,
+        'center'
+      );
+    }
     return { hasFrontier, fx, fy, lh, activeWordBox: syncMode === 'line' ? null : activeWordBox };
   }
 
@@ -2491,6 +2638,7 @@ export class LyricWallpaperEngine {
     adjustedMs: number,
     audio: AudioMetrics,
     dt: number,
+    settings: VisualSettings,
     family: string,
     w: number,
     h: number,
@@ -2550,12 +2698,24 @@ export class LyricWallpaperEngine {
     }
     ctx.clip();
 
+    const activeCaptionLine = track.lines[targetIdx];
+    const hasRomCap =
+      settings.scriptDisplay === 'both' &&
+      Boolean(activeCaptionLine?.romanized?.trim()) &&
+      activeCaptionLine.romanized!.trim() !== activeCaptionLine.text.trim();
+    const hasTrCap =
+      settings.showTranslation && Boolean(activeCaptionLine?.translation?.trim());
+    const captionCount = (hasRomCap ? 1 : 0) + (hasTrCap ? 1 : 0);
+    const captionSpace = captionCount > 0 ? captionCount * Math.max(20, activeFont * 0.62) + 8 : 0;
+
     for (let i = 0; i < track.lines.length; i++) {
       const dist = i - this.auraScrollY;
       if (Math.abs(dist) > 5.5) continue;
 
       const line = track.lines[i];
-      const y = anchorY + dist * rowStep;
+      const isLineRtl = detectTextDirection(line.text, settings.textDirection) === 'rtl';
+      const nudgeDown = dist > 0.15 ? Math.min(1, dist) * captionSpace : 0;
+      const y = anchorY + dist * rowStep + nudgeDown;
       const absD = Math.abs(dist);
       const isCurrent = i === targetIdx;
       const isPast = dist < 0;
@@ -2581,7 +2741,11 @@ export class LyricWallpaperEngine {
         const s = fSize / sp.baseFont;
         const scaledW = sp.drawW * s;
         const scaledH = sp.drawH * s;
-        const drawX = isNarrow ? listX - scaledW * 0.5 : listX - sp.padX * s;
+        const drawX = isNarrow
+          ? listX - scaledW * 0.5
+          : isLineRtl
+            ? listX + maxListW - (scaledW - sp.padX * s)
+            : listX - sp.padX * s;
         const drawY = y - (sp.padY + sp.baseFont * 0.95) * s;
         if (softAlpha > 0.015) {
           ctx.save();
@@ -2600,14 +2764,21 @@ export class LyricWallpaperEngine {
 
       ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.textAlign = isNarrow ? 'center' : 'left';
-      this.setFont(ctx, family, fSize, 800, false, -fSize * 0.025);
+      const lineAlign: 'center' | 'left' | 'right' = isNarrow
+        ? 'center'
+        : isLineRtl
+          ? 'right'
+          : 'left';
+      const anchorX = isNarrow ? listX : isLineRtl ? listX + maxListW : listX;
+      ctx.textAlign = lineAlign;
+      this.setFont(ctx, family, fSize, 800, false, -fSize * 0.025, line.text, settings.textDirection);
 
       const syncMode = getSyncDisplayMode(track.syncTier);
+      let captionBaseY = y + Math.max(24, fSize * 0.92);
 
       if ((syncMode === 'syllable' || syncMode === 'word') && line.words.length > 0) {
         // Memoize active Aura line token measurements so we run 0 measureText calls/frame while line holds
-        const mKey = `${track.id}|${line.index}|${Math.round(fSize * 2)}|${family}|${Math.round(maxListW)}`;
+        const mKey = `${track.id}|${line.index}|${Math.round(fSize * 2)}|${family}|${Math.round(maxListW)}|${isLineRtl ? 1 : 0}`;
         let meas = this.auraActiveCache.get(mKey);
         if (!meas) {
           if (this.auraActiveCache.size >= 24) {
@@ -2620,7 +2791,7 @@ export class LyricWallpaperEngine {
             rawWordW.reduce((s, mw) => s + mw, 0) + Math.max(0, line.words.length - 1) * spaceRaw;
           const fitScale = rawLineW > maxListW ? maxListW / rawLineW : 1;
           const renderFont = fSize * fitScale;
-          this.setFont(ctx, family, renderFont, 800, false, -renderFont * 0.025);
+          this.setFont(ctx, family, renderFont, 800, false, -renderFont * 0.025, line.text, settings.textDirection);
           const spaceW = Math.max(5, ctx.measureText(' ').width);
           const words = line.words.map((wd) => {
             const width = ctx.measureText(wd.text).width;
@@ -2630,23 +2801,32 @@ export class LyricWallpaperEngine {
           meas = { renderFont, spaceW, rawLineW, fitScale, words };
           this.auraActiveCache.set(mKey, meas);
         } else {
-          this.setFont(ctx, family, meas.renderFont, 800, false, -meas.renderFont * 0.025);
+          this.setFont(ctx, family, meas.renderFont, 800, false, -meas.renderFont * 0.025, line.text, settings.textDirection);
         }
 
         const { renderFont, spaceW, rawLineW, fitScale, words: wordMetrics } = meas;
-        let curX = isNarrow ? listX - rawLineW * fitScale * 0.5 : listX;
+        captionBaseY = y + Math.max(24, renderFont * 0.96);
+        let curX = isLineRtl
+          ? isNarrow
+            ? listX + rawLineW * fitScale * 0.5
+            : listX + maxListW
+          : isNarrow
+            ? listX - rawLineW * fitScale * 0.5
+            : listX;
         ctx.textAlign = 'left';
 
         for (let wi = 0; wi < line.words.length; wi++) {
           const wd = line.words[wi];
           const wWidth = wordMetrics[wi].width;
+          const wordLeft = isLineRtl ? curX - wWidth : curX;
+          const isArabicWord = hasArabicScript(wd.text);
 
-          if (syncMode === 'syllable' && wd.syllables.length > 0) {
+          if (syncMode === 'syllable' && !isArabicWord && wd.syllables.length > 0) {
             // Preserve exact font kerning by clipping full word text to each syllable's exact span
             const sWidths = wordMetrics[wi].syllWidths;
             const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
             const lastSi = wd.syllables.length - 1;
-            let sx = curX;
+            let sx = wordLeft;
 
             for (let si = 0; si < wd.syllables.length; si++) {
               const sy = wd.syllables[si];
@@ -2658,7 +2838,6 @@ export class LyricWallpaperEngine {
               if (sState.state === 'active') {
                 const liftY = this.reducedMotion ? 0 : -sState.pulse * 2.2;
                 ctx.save();
-                // Tight luminous cover-adaptive pill strictly behind the exact active syllable
                 ctx.fillStyle = this.coverTheme.glowRgba(0.30 + sState.pulse * 0.14);
                 drawRoundedRect(
                   ctx,
@@ -2677,10 +2856,9 @@ export class LyricWallpaperEngine {
                 ctx.shadowColor = this.coverTheme.softHex;
                 ctx.shadowBlur = 14;
                 ctx.fillStyle = '#FFFFFF';
-                ctx.fillText(wd.text, curX, y + liftY);
+                ctx.fillText(wd.text, wordLeft, y + liftY);
                 ctx.restore();
 
-                // Razor-sharp glowing accent underline directly under the exact active syllable
                 ctx.shadowColor = this.coverTheme.softHex;
                 ctx.shadowBlur = 10;
                 ctx.fillStyle = this.coverTheme.softHex;
@@ -2703,13 +2881,13 @@ export class LyricWallpaperEngine {
                   sState.state === 'past'
                     ? '#FFFFFF'
                     : 'rgba(226, 232, 240, 0.34)';
-                ctx.fillText(wd.text, curX, y);
+                ctx.fillText(wd.text, wordLeft, y);
                 ctx.restore();
               }
               sx += sw;
             }
           } else {
-            // Exact word sync: highlight whole word cleanly with zero mid-word breaks
+            // Exact word sync (or connected cursive Arabic/Urdu word highlight)
             const wState = computeWordState(wd, adjustedMs);
             if (wState.state === 'active') {
               const liftY = this.reducedMotion ? 0 : -wState.pulse * 2.0;
@@ -2717,7 +2895,7 @@ export class LyricWallpaperEngine {
               ctx.fillStyle = this.coverTheme.glowRgba(0.26 + wState.pulse * 0.12);
               drawRoundedRect(
                 ctx,
-                curX - 3,
+                wordLeft - 3,
                 y - renderFont * 0.86 + liftY,
                 wWidth + 6,
                 renderFont * 1.12,
@@ -2728,13 +2906,13 @@ export class LyricWallpaperEngine {
               ctx.shadowColor = this.coverTheme.softHex;
               ctx.shadowBlur = 14;
               ctx.fillStyle = '#FFFFFF';
-              ctx.fillText(wd.text, curX, y + liftY);
+              ctx.fillText(wd.text, wordLeft, y + liftY);
 
               ctx.shadowBlur = 10;
               ctx.fillStyle = this.coverTheme.softHex;
               drawRoundedRect(
                 ctx,
-                curX,
+                wordLeft,
                 y + renderFont * 0.24 + liftY,
                 wWidth,
                 Math.max(2.5, renderFont * 0.08),
@@ -2747,25 +2925,30 @@ export class LyricWallpaperEngine {
                 wState.state === 'past'
                   ? '#FFFFFF'
                   : 'rgba(226, 232, 240, 0.34)';
-              ctx.fillText(wd.text, curX, y);
+              ctx.fillText(wd.text, wordLeft, y);
             }
           }
 
-          curX += wWidth + spaceW;
+          curX += isLineRtl ? -(wWidth + spaceW) : wWidth + spaceW;
         }
       } else {
         // Line sync (or inactive lines): clean full-line rendering
         ctx.fillStyle = isCurrent ? '#FFFFFF' : 'rgba(226, 232, 240, 0.9)';
-        ctx.fillText(line.text, listX, y, maxListW);
+        ctx.fillText(line.text, anchorX, y, maxListW);
 
         // Subtle luminous accent underline on active line
         if (isCurrent) {
           const lPct = computeLineState(line, adjustedMs).progress;
           const tw = Math.min(maxListW, ctx.measureText(line.text).width);
+          const barW = tw * lPct;
           ctx.fillStyle = this.coverTheme.softHex;
           ctx.globalAlpha = 0.72;
-          const barLeft = isNarrow ? listX - tw * 0.5 : listX;
-          ctx.fillRect(barLeft, y + 10, tw * lPct, 2);
+          const barLeft = isNarrow
+            ? listX - tw * 0.5 + (isLineRtl ? tw - barW : 0)
+            : isLineRtl
+              ? listX + maxListW - barW
+              : listX;
+          ctx.fillRect(barLeft, y + 10, barW, 2);
         }
       }
 
@@ -2774,6 +2957,20 @@ export class LyricWallpaperEngine {
       }
       this.clearLetterSpacing(ctx);
       ctx.restore();
+
+      if (captionCount > 0) {
+        this.drawLyricCaptions(
+          ctx,
+          line,
+          settings,
+          family,
+          anchorX,
+          captionBaseY,
+          maxListW,
+          lineAlign,
+          alpha
+        );
+      }
     }
     ctx.restore();
   }
@@ -2962,7 +3159,8 @@ export class LyricWallpaperEngine {
         node.fontSize,
         node.fontWeight,
         false,
-        -node.fontSize * 0.036
+        -node.fontSize * 0.036,
+        node.text
       );
       ctx.shadowColor = isActive ? `rgba(${starAccent.rgb[0]}, ${starAccent.rgb[1]}, ${starAccent.rgb[2]}, 0.42)` : 'rgba(0, 0, 0, 0.75)';
       ctx.shadowBlur = isActive ? 10 : 4;
@@ -2970,8 +3168,9 @@ export class LyricWallpaperEngine {
       ctx.shadowOffsetY = 0;
 
       const ly = node.labelY + reveal.offsetY;
+      const isArabicNode = hasArabicScript(node.text);
 
-      if (!isOutgoing && !isIntro && syncMode === 'syllable' && isActive && node.word.syllables.length > 0) {
+      if (!isOutgoing && !isIntro && syncMode === 'syllable' && !isArabicNode && isActive && node.word.syllables.length > 0) {
         // Exact syllable-level highlight right on the constellation star label (works for 1+ syllables, preserves kerning)
         const fullW = ctx.measureText(node.text).width;
         const sWidths = node.word.syllables.map((s) => Math.max(1, ctx.measureText(s.text).width));
@@ -3039,7 +3238,7 @@ export class LyricWallpaperEngine {
           }
           sx += sw;
         }
-      } else if (!isOutgoing && !isIntro && syncMode === 'word' && isActive) {
+      } else if (!isOutgoing && !isIntro && (syncMode === 'word' || (syncMode === 'syllable' && isArabicNode)) && isActive) {
         // Exact word-level highlight pill + crisp underline on the active constellation star
         const fullW = ctx.measureText(node.text).width;
         const labelLeft = node.labelX - fullW * 0.5;
@@ -3116,19 +3315,21 @@ export class LyricWallpaperEngine {
     nowSec: number,
     dt: number,
     beat: number,
+    settings: VisualSettings,
     family: string,
     w: number,
     h: number,
     manualScale: number
   ): void {
     const syncMode = getSyncDisplayMode(track.syncTier);
+    const isRtlLine = detectTextDirection(line.text, settings.textDirection) === 'rtl';
     const prevCachedNodes = this.cachedConstellationNodes;
     const prevCachedEdges = this.cachedConstellationEdges;
-    const cKey = `${track.id}:${activeIndex}:${line.text}:${w}x${h}:${manualScale.toFixed(2)}`;
+    const cKey = `${track.id}:${activeIndex}:${line.text}:${w}x${h}:${manualScale.toFixed(2)}:${isRtlLine ? 1 : 0}`;
     let nodes = this.cachedConstellationNodes;
     if (cKey !== this.cachedConstellationKey || nodes.length === 0) {
       this.cachedConstellationKey = cKey;
-      nodes = computeConstellationPath(line, w, h, manualScale);
+      nodes = computeConstellationPath(line, w, h, manualScale, isRtlLine);
       this.cachedConstellationNodes = nodes;
       this.cachedConstellationEdges = computeConstellationEdges(nodes);
     }
@@ -3148,10 +3349,12 @@ export class LyricWallpaperEngine {
     const lineKey = `${track.id}:${activeIndex}:${line.text}`;
     if (lineKey !== this.constellationLineKey) {
       if (this.lastRenderedLine && this.lastRenderedTrackId === track.id && this.lastRenderedLine !== line) {
+        const outIsRtl =
+          detectTextDirection(this.lastRenderedLine.text, settings.textDirection) === 'rtl';
         const outNodes =
           prevCachedNodes.length === this.lastRenderedLine.words.length
             ? prevCachedNodes
-            : computeConstellationPath(this.lastRenderedLine, w, h, manualScale);
+            : computeConstellationPath(this.lastRenderedLine, w, h, manualScale, outIsRtl);
         this.outgoingConstellation = {
           line: this.lastRenderedLine,
           nodes: outNodes,
@@ -3285,6 +3488,20 @@ export class LyricWallpaperEngine {
       w,
       h
     );
+
+    if (!isIntro) {
+      this.drawLyricCaptions(
+        ctx,
+        line,
+        settings,
+        family,
+        w * 0.5,
+        Math.min(h - 68, h * 0.8),
+        w * 0.82,
+        'center',
+        env.alpha
+      );
+    }
   }
 
   public renderFrame(
@@ -3439,6 +3656,7 @@ export class LyricWallpaperEngine {
             adjustedMs,
             audio,
             dt,
+            settings,
             family,
             w,
             h,
@@ -3455,6 +3673,7 @@ export class LyricWallpaperEngine {
             nowSec,
             dt,
             audio.beat,
+            settings,
             family,
             w,
             h,

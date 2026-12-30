@@ -811,3 +811,175 @@ test('computeLensBlurWeights cross-fades cleanly across 3 MIP levels summing to 
   assert.ok(mid2.sharpAlpha === 0 && mid2.softAlpha > 0 && mid2.heavyAlpha > 0);
   assert.ok(Math.abs(mid2.sharpAlpha + mid2.softAlpha + mid2.heavyAlpha - 1) < 1e-6);
 });
+
+test('rtlAndScript detects RTL, Arabic, Urdu, overrides, and selects proper webfonts', async () => {
+  const {
+    hasRtlCharacters,
+    hasArabicScript,
+    isUrduScript,
+    detectTextDirection,
+    resolveFontFamilyForText,
+    detectTrackDirection,
+  } = await import('./rtlAndScript');
+
+  const urdu = 'تم میرے پاس ہوتے ہو';
+  const arabic = 'مرحبا بالعالم الجميل';
+  const english = 'Walking under midnight stars';
+
+  assert.equal(hasRtlCharacters(urdu), true);
+  assert.equal(hasArabicScript(urdu), true);
+  assert.equal(isUrduScript(urdu), true);
+
+  assert.equal(hasRtlCharacters(arabic), true);
+  assert.equal(hasArabicScript(arabic), true);
+  assert.equal(isUrduScript(arabic), false);
+
+  assert.equal(hasRtlCharacters(english), false);
+  assert.equal(hasArabicScript(english), false);
+  assert.equal(isUrduScript(english), false);
+
+  // First-strong detection & explicit overrides
+  assert.equal(detectTextDirection(urdu, 'auto'), 'rtl');
+  assert.equal(detectTextDirection(arabic, 'auto'), 'rtl');
+  assert.equal(detectTextDirection(english, 'auto'), 'ltr');
+  assert.equal(detectTextDirection('123 — سلام hello', 'auto'), 'rtl');
+  assert.equal(detectTextDirection('Hello سلام', 'auto'), 'ltr');
+  assert.equal(detectTextDirection(english, 'rtl'), 'rtl');
+  assert.equal(detectTextDirection(urdu, 'ltr'), 'ltr');
+
+  // Font resolution preserves English base font and adds cursive webfonts for Arabic/Urdu
+  const base = '"Inter", sans-serif';
+  assert.equal(resolveFontFamilyForText(base, english), base);
+  const arFont = resolveFontFamilyForText(base, arabic);
+  assert.match(arFont, /Vazirmatn/);
+  assert.match(arFont, /Noto Naskh Arabic/);
+  assert.ok(arFont.includes(base));
+  const urFont = resolveFontFamilyForText(base, urdu);
+  assert.match(urFont, /Noto Nastaliq Urdu/);
+  assert.match(urFont, /Vazirmatn/);
+
+  assert.equal(detectTrackDirection([{ text: urdu }, { text: arabic }, { text: english }], 'auto'), 'rtl');
+  assert.equal(detectTrackDirection([{ text: english }, { text: urdu }, { text: english }], 'auto'), 'ltr');
+  assert.equal(detectTrackDirection([{ text: english }], 'rtl'), 'rtl');
+});
+
+test('transliterateFallback and buildRomanizedTrack preserve timing and downgrade syllable sync honestly', async () => {
+  const { transliterateFallback, buildRomanizedTrack } = await import('./rtlAndScript');
+
+  const urduOut = transliterateFallback('دل ہے تم');
+  assert.ok(urduOut.length > 0);
+  assert.equal(/[\u0600-\u06FF]/.test(urduOut), false, 'Expected Urdu script transliterated to Latin');
+
+  const arabicOut = transliterateFallback('سلام');
+  assert.ok(arabicOut.length > 0);
+  assert.equal(/[\u0600-\u06FF]/.test(arabicOut), false, 'Expected Arabic script transliterated to Latin');
+
+  const cyrillicOut = transliterateFallback('Привет');
+  assert.ok(/Privet/i.test(cyrillicOut), `Expected Cyrillic transliteration, got ${cyrillicOut}`);
+
+  const hindiOut = transliterateFallback('नमस्ते');
+  assert.ok(hindiOut.length > 0);
+  assert.equal(/[\u0900-\u097F]/.test(hindiOut), false, 'Expected Devanagari transliterated to Latin');
+
+  // Latin strings stay unchanged
+  assert.equal(transliterateFallback('Midnight stars glow'), 'Midnight stars glow');
+
+  const track = buildTrackFromRawLyrics({
+    title: 'Sample',
+    artist: 'Artist',
+    durationMs: 10_000,
+    yrc: '[1000,3000](1000,500,0)Mid(1500,500,0)night (2000,1000,0)sky\n[4200,2000](4200,1000,0)Stay (5200,1000,0)here',
+  });
+  assert.ok(track);
+  assert.equal(track.syncTier, 'syllable');
+  track.lines[0].romanized = 'Raat ka aasman';
+  track.lines[1].romanized = 'Yahan raho';
+
+  const romTrack = buildRomanizedTrack(track);
+  assert.equal(romTrack.syncTier, 'word');
+  assert.equal(romTrack.lines[0].text, 'Raat ka aasman');
+  assert.equal(romTrack.lines[0].startMs, track.lines[0].startMs);
+  assert.equal(romTrack.lines[0].endMs, track.lines[0].endMs);
+  assert.equal(romTrack.lines[0].words.length, 3);
+  assert.equal(romTrack.lines[0].words[0].text, 'Raat');
+  assert.equal(romTrack.lines[0].words[2].text, 'aasman');
+  assert.equal(romTrack.lines[0].words[0].startMs, track.lines[0].startMs);
+  assert.equal(romTrack.lines[0].words[2].endMs, track.lines[0].endMs);
+});
+
+test('computeSquareWordLayout and computeConstellationPath place words right-to-left when isRtl is true', () => {
+  const parsed = parseLrcLyrics('[00:01.00]تم میرے پاس ہو', 10_000);
+  assert.ok(parsed);
+  const line = parsed.lines[0];
+
+  const sq = computeSquareWordLayout(
+    line,
+    720,
+    450,
+    500,
+    false,
+    1,
+    (text, fontSize) => Math.max(12, text.length * fontSize * 0.56),
+    true
+  );
+  // Words sharing a row must flow right-to-left (earlier wordIndex has larger x)
+  const firstRowWords = sq.words.filter((w) => w.row === sq.words[0].row);
+  assert.ok(firstRowWords.length >= 1);
+  for (let i = 1; i < firstRowWords.length; i++) {
+    assert.ok(
+      firstRowWords[i - 1].x > firstRowWords[i].x,
+      `Expected RTL row order: word ${i - 1} (${firstRowWords[i - 1].x}) > word ${i} (${firstRowWords[i].x})`
+    );
+  }
+
+  const stars = computeConstellationPath(line, 1440, 900, 1, true);
+  assert.equal(stars.length, line.words.length);
+  assert.ok(
+    stars[0].starX > stars[stars.length - 1].starX,
+    `Expected RTL constellation star 0 (${stars[0].starX}) right of last star (${stars[stars.length - 1].starX})`
+  );
+});
+
+test('normKey handles Unicode scripts without collisions and isSafeHttpsUrl upgrades http', async () => {
+  const { normKey, isSafeHttpsUrl } = await import('../../server/lyricsService');
+
+  const keyUrdu1 = normKey('دل دل پاکستان', 'وائٹل سائنز');
+  const keyUrdu2 = normKey('تم ہی ہو', 'اریجیت سنگھ');
+  const keyArabic = normKey('يا ليل يا عين', 'فيروز');
+
+  assert.notEqual(keyUrdu1, '|');
+  assert.notEqual(keyUrdu2, '|');
+  assert.notEqual(keyArabic, '|');
+  assert.notEqual(keyUrdu1, keyUrdu2);
+  assert.notEqual(keyUrdu1, keyArabic);
+
+  // Strip parenthetical remix/edition tags safely
+  assert.equal(normKey('Midnight (Remastered)', 'Echo [Live]'), 'midnight|echo');
+
+  assert.equal(isSafeHttpsUrl('http://example.com/cover.jpg'), 'https://example.com/cover.jpg');
+  assert.equal(isSafeHttpsUrl('https://is1-ssl.mzstatic.com/image/a.jpg'), 'https://is1-ssl.mzstatic.com/image/a.jpg');
+  assert.equal(isSafeHttpsUrl('javascript:alert(1)'), undefined);
+  assert.equal(isSafeHttpsUrl('ftp://example.com/a.jpg'), undefined);
+  assert.equal(isSafeHttpsUrl(''), undefined);
+});
+
+test('getProxiedArtworkUrl proxies remote HTTP/HTTPS covers and leaves local/data URLs untouched', async () => {
+  const { getProxiedArtworkUrl } = await import('./coverPalette');
+
+  const httpsUrl = 'https://is1-ssl.mzstatic.com/image/cover.jpg?a=1';
+  assert.equal(
+    getProxiedArtworkUrl(httpsUrl),
+    `/api/artwork-proxy?url=${encodeURIComponent(httpsUrl)}`
+  );
+
+  const httpUrl = 'http://p1.music.126.net/cover.jpg';
+  assert.equal(
+    getProxiedArtworkUrl(httpUrl),
+    `/api/artwork-proxy?url=${encodeURIComponent('https://p1.music.126.net/cover.jpg')}`
+  );
+
+  assert.equal(getProxiedArtworkUrl('/assets/local.png'), '/assets/local.png');
+  assert.equal(getProxiedArtworkUrl('data:image/png;base64,abc'), 'data:image/png;base64,abc');
+  assert.equal(getProxiedArtworkUrl(''), '');
+});
+

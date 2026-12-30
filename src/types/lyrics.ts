@@ -14,6 +14,10 @@ export type FontStyle = 'inter-tight' | 'jakarta' | 'bricolage' | 'instrument';
 
 export type AudioSourceMode = 'pulse' | 'preview' | 'file' | 'mic';
 
+export type TextDirection = 'auto' | 'ltr' | 'rtl';
+
+export type ScriptDisplayMode = 'original' | 'romanized' | 'both';
+
 export interface LyricSyllable {
   text: string;
   startMs: number;
@@ -36,6 +40,8 @@ export interface LyricLine {
   energy: number; // 0..1 normalized intensity
   isPeak?: boolean;
   sectionLabel?: string;
+  romanized?: string;
+  translation?: string;
 }
 
 export interface HighlightSegment {
@@ -163,4 +169,8 @@ export interface VisualSettings {
   coverTintStrength: number; // 0..1
   filmGrain: boolean;
   hidePlayerInWallpaper: boolean;
+  scriptDisplay: ScriptDisplayMode;
+  showTranslation: boolean;
+  translationLang: string;
+  textDirection: TextDirection;
 }

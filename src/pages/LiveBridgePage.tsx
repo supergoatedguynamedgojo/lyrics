@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Copy, Check, Download, Send, Radio, Loader2 } from 'lucide-react';
+import { Copy, Check, Loader2 } from 'lucide-react';
 import type {
   LiveBridgeCommandAction,
   LiveBridgePayload,
@@ -44,7 +44,6 @@ export function useLiveBridgeSocket({
     const burstTimers: ReturnType<typeof setTimeout>[] = [];
     let attempt = 0;
 
-    // Sliding window of RTT/offset samples; always trust lowest RTT to reject OS jitter
     const samples: { rtt: number; offset: number; at: number }[] = [];
     let clockOffsetMs = 0;
     let hasClockSync = false;
@@ -82,7 +81,6 @@ export function useLiveBridgeSocket({
         ws.send(JSON.stringify(msg));
         return;
       }
-      // Graceful HTTP fallback if WS is mid-reconnect
       void fetch('/api/live/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -106,7 +104,6 @@ export function useLiveBridgeSocket({
           setConnState('connected');
           ws.send(JSON.stringify({ type: 'request_sync' }));
 
-          // Burst 4 rapid clock probes to lock onto minimum-RTT offset immediately
           sendPing();
           for (const delay of [50, 120, 240]) {
             burstTimers.push(setTimeout(sendPing, delay));
@@ -262,7 +259,7 @@ export function LiveBridgePanel({
     e.preventDefault();
     const t = pushTitle.trim();
     if (!t) {
-      setPushMsg('Enter a song title to push.');
+      setPushMsg('Enter a song title.');
       return;
     }
     setPushing(true);
@@ -281,14 +278,14 @@ export function LiveBridgePanel({
       });
       const data = await res.json();
       if (!res.ok) {
-        setPushMsg(data?.error || 'Push failed.');
+        setPushMsg(data?.error || 'Send failed.');
         return;
       }
-      setPushMsg(`Queued "${t}". Fetching best synced lyrics...`);
+      setPushMsg(`Queued "${t}".`);
       setPushTitle('');
       setPushArtist('');
     } catch {
-      setPushMsg('Could not reach /api/live/update.');
+      setPushMsg('Could not reach live server.');
     } finally {
       setPushing(false);
     }
@@ -305,49 +302,35 @@ export function LiveBridgePanel({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Socket Ready / Bridge Live Status */}
-      <section className="rounded-xl bg-white/[0.04] border border-white/10 px-3.5 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <Radio
-            size={15}
-            className={
-              presence.bridgeConnected
-                ? 'text-emerald-400 shrink-0'
-                : connState === 'connected'
-                  ? 'text-sky-300 shrink-0'
-                  : 'text-amber-300 shrink-0'
-            }
-            aria-hidden="true"
-          />
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-white">
-              {presence.bridgeConnected
-                ? `Bridge live (${presence.bridgeCount})`
-                : connState === 'connected'
-                  ? 'Socket ready'
-                  : 'Reconnecting'}
-            </div>
-            <div className="text-[11px] text-slate-400 truncate">
-              {presence.bridgeConnected
-                ? '2-way PC playback sync active'
-                : 'Listening for Rust bridge on /ws/live'}
-            </div>
-          </div>
-        </div>
-      </section>
+    <div className="space-y-6">
+      {/* Connection status (plain line) */}
+      <div className="flex items-center justify-between text-xs">
+        <span className="flex items-center gap-2 text-zinc-200 font-medium">
+          {presence.bridgeConnected && (
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+          )}
+          {presence.bridgeConnected
+            ? `Connected (${presence.bridgeCount})`
+            : connState === 'connected'
+              ? 'Waiting for bridge'
+              : 'Reconnecting'}
+        </span>
+        <span className="font-mono text-[11px] text-zinc-500">/ws/live</span>
+      </div>
 
-      {/* Send a Track Right Now */}
-      <section className="space-y-2.5">
-        <h3 className="text-xs font-medium text-neutral-200">Send a Track Right Now</h3>
+      {/* Send Track */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5">
+        <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+          Send Track
+        </h3>
         <form onSubmit={handleManualPush} className="space-y-2">
           <input
             type="text"
             value={pushTitle}
             onChange={(e) => setPushTitle(e.target.value)}
-            placeholder="Song title (e.g. Blinding Lights)"
+            placeholder="Song title"
             aria-label="Now playing song title"
-            className="w-full rounded-lg bg-white/6 border border-white/12 px-3 py-2 text-sm text-white placeholder:text-neutral-500"
+            className="w-full rounded-md bg-white/[0.04] border border-white/[0.1] focus:border-white/30 focus:outline-none px-3 py-2 text-xs text-white placeholder:text-zinc-600"
           />
           <input
             type="text"
@@ -355,117 +338,113 @@ export function LiveBridgePanel({
             onChange={(e) => setPushArtist(e.target.value)}
             placeholder="Artist (optional)"
             aria-label="Now playing artist"
-            className="w-full rounded-lg bg-white/6 border border-white/12 px-3 py-2 text-sm text-white placeholder:text-neutral-500"
+            className="w-full rounded-md bg-white/[0.04] border border-white/[0.1] focus:border-white/30 focus:outline-none px-3 py-2 text-xs text-white placeholder:text-zinc-600"
           />
           <button
             type="submit"
             disabled={pushing}
-            className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-[#040916] text-xs font-semibold transition-colors disabled:opacity-50"
+            className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-medium transition-colors disabled:opacity-50"
           >
-            {pushing ? <Loader2 size={14} className="animate-spin" /> : <Send size={13} />}
-            <span>{pushing ? 'Sending...' : 'Send to Live Socket'}</span>
+            {pushing && <Loader2 size={12} className="animate-spin" />}
+            <span>{pushing ? 'Sending...' : 'Send'}</span>
           </button>
         </form>
-        {pushMsg && <p className="text-xs leading-relaxed text-slate-200">{pushMsg}</p>}
-        {fetchError && <p className="text-xs text-rose-300 leading-relaxed">{fetchError}</p>}
+        {pushMsg && <p className="text-[11px] text-zinc-400">{pushMsg}</p>}
+        {fetchError && <p className="text-[11px] text-rose-400 leading-relaxed">{fetchError}</p>}
       </section>
 
-      {/* Standalone Rust All-in-One Server + site.zip Download */}
-      <section className="space-y-3 border-t border-white/8 pt-4">
-        <div className="space-y-2">
-          <h3 className="text-xs font-medium text-slate-200">All-in-One Local Rust App</h3>
-          <div className="flex flex-wrap gap-2">
-            <a
-              href="/api/live/rust-bridge"
-              download="lyricframe-bridge-rust.zip"
-              style={{ color: 'var(--lf-accent)' }}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs font-medium transition-colors whitespace-nowrap"
-            >
-              <Download size={13} />
-              <span>Rust bridge .zip</span>
-            </a>
-            <a
-              href="/api/live/site-bundle"
-              download="site.zip"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap"
-            >
-              <Download size={13} />
-              <span>site.zip (web build)</span>
-            </a>
-          </div>
+      {/* Downloads & Run Command */}
+      <section className="space-y-3 border-t border-white/[0.07] pt-5">
+        <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+          Desktop Bridge
+        </h3>
+        <div className="grid grid-cols-2 gap-1.5">
+          <a
+            href="/api/live/rust-bridge"
+            download="lyricframe-bridge-rust.zip"
+            className="py-2 px-3 rounded-md border border-white/[0.1] hover:border-white/25 text-center text-xs text-zinc-200 hover:text-white transition-colors whitespace-nowrap"
+          >
+            Rust bridge
+          </a>
+          <a
+            href="/api/live/site-bundle"
+            download="site.zip"
+            className="py-2 px-3 rounded-md border border-white/[0.1] hover:border-white/25 text-center text-xs text-zinc-200 hover:text-white transition-colors whitespace-nowrap"
+          >
+            Web bundle
+          </a>
         </div>
-        <p className="text-xs text-slate-400 leading-relaxed">
-          Put the unzipped <code className="text-slate-200">site\</code> folder beside{' '}
-          <code className="text-slate-200">lyricframe-bridge.exe</code>, run it in PowerShell, and
-          open <code className="text-slate-200">http://127.0.0.1:3000</code>. Queries NetEase YRC,
-          KuGou KRC, QQ Music, LRCLIB v2/Lyricsfile, and Lyrics.ovh with strict{' '}
-          <span className="text-slate-200">syllable &gt; word &gt; line</span> priority.
-        </p>
 
-        <div className="rounded-xl bg-black/55 border border-white/10 p-3 font-mono text-[11px] text-neutral-200 flex items-center justify-between gap-2">
+        <div className="rounded-md bg-white/[0.03] border border-white/[0.08] px-3 py-2 font-mono text-[11px] text-zinc-300 flex items-center justify-between gap-2">
           <code className="truncate">{runCommand}</code>
           <button
             type="button"
             onClick={() => void handleCopyCommand()}
             aria-label="Copy command"
-            className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 shrink-0"
+            className="text-zinc-500 hover:text-white transition-colors shrink-0"
           >
-            {copiedCmd ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+            {copiedCmd ? <Check size={13} className="text-zinc-200" /> : <Copy size={13} />}
           </button>
         </div>
 
-        <details className="group rounded-xl bg-white/[0.02] border border-white/8 px-3 py-2">
-          <summary className="cursor-pointer select-none text-[11px] font-medium text-neutral-300 hover:text-white list-none flex items-center justify-between">
-            <span>Remote connect &amp; Windows build commands</span>
-            <span className="text-neutral-500 group-open:rotate-180 transition-transform text-[10px]">
-              ▾
-            </span>
+        <details className="group">
+          <summary className="cursor-pointer select-none text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors list-none flex items-center justify-between py-0.5">
+            <span>Remote &amp; build commands</span>
+            <span className="group-open:rotate-180 transition-transform text-[10px]">▾</span>
           </summary>
-          <div className="mt-2.5 text-[11px] text-neutral-400 space-y-1.5 leading-relaxed">
-            <div>Connect to this hosted preview instead:</div>
-            <pre className="rounded-lg bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
+          <div className="mt-2 space-y-2 text-[11px] text-zinc-500">
+            <pre className="rounded-md bg-white/[0.03] border border-white/[0.07] p-2.5 overflow-x-auto font-mono text-[10.5px] text-zinc-400">
               {remoteCommand}
             </pre>
-            <div>Cross-compile for Windows (.exe):</div>
-            <pre className="rounded-lg bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
+            <pre className="rounded-md bg-white/[0.03] border border-white/[0.07] p-2.5 overflow-x-auto font-mono text-[10.5px] text-zinc-400">
               {crossCompileCmd}
             </pre>
           </div>
         </details>
       </section>
 
-      {/* Quick Mode Picker */}
-      <section className="space-y-2 border-t border-white/8 pt-4">
-        <h3 className="text-xs font-medium text-neutral-200">Live Atmosphere</h3>
-        <div className="flex flex-wrap gap-1.5">
-          {VISUAL_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => onSelectMode(m.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                activeMode === m.id
-                  ? 'bg-white text-neutral-950'
-                  : 'bg-white/6 text-neutral-300 hover:bg-white/12'
-              }`}
-            >
-              {m.shortLabel}
-            </button>
-          ))}
+      {/* Quick Atmosphere */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5">
+        <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+          Atmosphere
+        </h3>
+        <div className="grid grid-cols-3 gap-1.5">
+          {VISUAL_MODES.map((m) => {
+            const active = activeMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onSelectMode(m.id)}
+                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-xs transition-colors ${
+                  active
+                    ? 'bg-white text-zinc-950 border-white font-medium'
+                    : 'bg-transparent text-zinc-400 border-white/[0.08] hover:border-white/20 hover:text-zinc-200'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: active ? '#18181b' : m.palette.accent }}
+                />
+                <span className="truncate">{m.shortLabel}</span>
+              </button>
+            );
+          })}
         </div>
       </section>
 
-      {/* Current Track Summary */}
-      <section className="border-t border-white/8 pt-3 text-xs text-neutral-400">
+      {/* Now Playing */}
+      <section className="border-t border-white/[0.07] pt-4 text-xs text-zinc-500">
         {currentTrack ? (
-          <>
-            <div className="text-neutral-200 font-medium">{currentTrack.title}</div>
-            <div className="mt-0.5">
-              {currentTrack.artist} · {currentTrack.source} · {currentTrack.syncTier} sync
+          <div className="space-y-0.5">
+            <div className="text-zinc-200 font-medium truncate">{currentTrack.title}</div>
+            <div className="text-[11px] truncate">
+              {currentTrack.artist} · {currentTrack.source} · {currentTrack.syncTier}
             </div>
-          </>
+          </div>
         ) : (
-          <div>No active track received yet.</div>
+          <div className="text-[11px]">No active track.</div>
         )}
       </section>
     </div>

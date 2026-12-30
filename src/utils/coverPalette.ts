@@ -299,23 +299,37 @@ export function deriveThemeFromTitle(title: string, artist: string, mode: Visual
   return harmonizeCoverRgb(rgb[0], rgb[1], rgb[2]);
 }
 
+export function getProxiedArtworkUrl(artworkUrl: string): string {
+  const trimmed = artworkUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('http://')) {
+    return `/api/artwork-proxy?url=${encodeURIComponent(trimmed.replace(/^http:\/\//, 'https://'))}`;
+  }
+  if (trimmed.startsWith('https://')) {
+    return `/api/artwork-proxy?url=${encodeURIComponent(trimmed)}`;
+  }
+  return trimmed;
+}
+
 /**
- * Loads an album cover image safely via our same-origin proxy (for CORS pixel reading)
- * and extracts the dominant color plus 4 vibrant quadrant swatches for light haze & orbs.
+ * Loads an album cover image safely via our same-origin cached proxy (for CORS pixel reading),
+ * then falls back to direct CORS and direct non-CORS loading so the cover always displays.
  */
 export async function extractCoverThemeFromImage(
   artworkUrl: string
 ): Promise<{ theme: CoverTheme; image: HTMLImageElement } | null> {
   if (typeof window === 'undefined' || !artworkUrl) return null;
 
-  const proxiedUrl = artworkUrl.startsWith('https://')
-    ? `/api/artwork-proxy?url=${encodeURIComponent(artworkUrl)}`
+  const proxiedUrl = getProxiedArtworkUrl(artworkUrl);
+  const directHttps = artworkUrl.startsWith('http://')
+    ? artworkUrl.replace(/^http:\/\//, 'https://')
     : artworkUrl;
 
-  const loadImg = (src: string) =>
+  const loadImg = (src: string, useCors: boolean) =>
     new Promise<HTMLImageElement>((resolve, reject) => {
       const img = new Image();
-      img.crossOrigin = 'anonymous';
+      if (useCors) img.crossOrigin = 'anonymous';
+      img.referrerPolicy = 'no-referrer';
       img.onload = () => resolve(img);
       img.onerror = () => reject(new Error('Image load failed'));
       img.src = src;
@@ -323,12 +337,17 @@ export async function extractCoverThemeFromImage(
 
   let img: HTMLImageElement;
   try {
-    img = await loadImg(proxiedUrl);
+    img = await loadImg(proxiedUrl, true);
   } catch {
     try {
-      img = await loadImg(artworkUrl);
+      img = await loadImg(directHttps, true);
     } catch {
-      return null;
+      try {
+        // Final fallback: load without CORS so Aura/Poster always display the album cover
+        img = await loadImg(directHttps, false);
+      } catch {
+        return null;
+      }
     }
   }
 
@@ -353,7 +372,7 @@ export async function extractCoverThemeFromImage(
       image: img,
     };
   } catch {
-    // Tainted canvas fallback (still return image for CSS/drawImage blur backdrop!)
+    // Tainted canvas fallback (still return image so drawImage displays the real cover art!)
     return { theme: harmonizeCoverRgb(110, 168, 254), image: img };
   }
 }

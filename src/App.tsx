@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Settings, Loader2 } from 'lucide-react';
 import type {
   AudioSourceMode,
@@ -19,6 +19,7 @@ import { parseBestLyrics } from './utils/lyricsParser';
 import { resolveTrackFromResponse } from './utils/rawLyricsToTrack';
 import { MODE_MAP } from './utils/moods';
 import { deriveThemeFromTitle, type CoverTheme } from './utils/coverPalette';
+import { buildRomanizedTrack } from './utils/rtlAndScript';
 import { BeatEngine } from './audio/beatEngine';
 import { WallpaperCanvas } from './components/WallpaperCanvas';
 import { PlaybackDock } from './components/PlaybackDock';
@@ -45,6 +46,10 @@ const DEFAULT_SETTINGS: VisualSettings = {
   coverTintStrength: 0.72,
   filmGrain: true,
   hidePlayerInWallpaper: true,
+  scriptDisplay: 'original',
+  showTranslation: false,
+  translationLang: 'en',
+  textDirection: 'auto',
 };
 
 export default function App() {
@@ -66,6 +71,11 @@ export default function App() {
   const [audioError, setAudioError] = useState<string | null>(null);
   const [analyzingAi, setAnalyzingAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [transformLoading, setTransformLoading] = useState(false);
+  const [transformError, setTransformError] = useState<string | null>(null);
+  const transformCacheRef = useRef(
+    new Map<string, { romanized: string[]; translations: string[] }>()
+  );
 
   const [coverTheme, setCoverTheme] = useState<CoverTheme>(() =>
     deriveThemeFromTitle('Lyricframe', 'Live Standby', DEFAULT_SETTINGS.mode)
@@ -74,6 +84,13 @@ export default function App() {
   const [modeFlashKey, setModeFlashKey] = useState(0);
 
   const track = liveTrack;
+  const displayTrack = useMemo(
+    () =>
+      liveTrack && settings.scriptDisplay === 'romanized'
+        ? buildRomanizedTrack(liveTrack)
+        : liveTrack,
+    [liveTrack, settings.scriptDisplay]
+  );
 
   const appRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef<number>(0);
@@ -105,6 +122,108 @@ export default function App() {
     const t = setTimeout(() => setToastError(null), 5000);
     return () => clearTimeout(t);
   }, [toastError]);
+
+  // Fetch & cache romanization / translation when enabled (never resets track reveal or playback!)
+  useEffect(() => {
+    const needRomanize = settings.scriptDisplay !== 'original';
+    const needTranslate = settings.showTranslation;
+    if (!liveTrack || liveTrack.lines.length === 0 || (!needRomanize && !needTranslate)) {
+      setTransformLoading(false);
+      setTransformError(null);
+      return;
+    }
+
+    const lang = settings.translationLang || 'en';
+    const missingRom = needRomanize && liveTrack.lines.some((l) => !l.romanized);
+    const missingTr = needTranslate && liveTrack.lines.some((l) => !l.translation);
+    if (!missingRom && !missingTr) {
+      setTransformLoading(false);
+      setTransformError(null);
+      return;
+    }
+
+    const cacheKey = `${liveTrack.id}|${lang}|${needRomanize ? 1 : 0}|${needTranslate ? 1 : 0}`;
+    const applyCached = (data: { romanized: string[]; translations: string[] }) => {
+      setLiveTrack((prev) => {
+        if (!prev || prev.id !== liveTrack.id) return prev;
+        let changed = false;
+        const nextLines = prev.lines.map((line, i) => {
+          const nextRom =
+            needRomanize && data.romanized[i] ? data.romanized[i] : line.romanized;
+          const nextTr =
+            needTranslate && data.translations[i] ? data.translations[i] : line.translation;
+          if (nextRom !== line.romanized || nextTr !== line.translation) {
+            changed = true;
+            return { ...line, romanized: nextRom, translation: nextTr };
+          }
+          return line;
+        });
+        return changed ? { ...prev, lines: nextLines } : prev;
+      });
+    };
+
+    const cached = transformCacheRef.current.get(cacheKey);
+    if (cached) {
+      applyCached(cached);
+      setTransformLoading(false);
+      setTransformError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setTransformLoading(true);
+    setTransformError(null);
+
+    void fetch('/api/lyrics/transform', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: liveTrack.title,
+        artist: liveTrack.artist,
+        lines: liveTrack.lines.map((l) => l.text),
+        romanize: needRomanize,
+        translate: needTranslate,
+        targetLang: lang,
+      }),
+    })
+      .then(async (res) => {
+        const data = (await res.json()) as {
+          romanized?: string[];
+          translations?: string[];
+          error?: string;
+        };
+        if (cancelled) return;
+        if (!res.ok) {
+          setTransformError(data?.error || 'Could not transform lyrics.');
+          return;
+        }
+        const entry = {
+          romanized: Array.isArray(data.romanized) ? data.romanized : [],
+          translations: Array.isArray(data.translations) ? data.translations : [],
+        };
+        if (transformCacheRef.current.size >= 24) {
+          const oldest = transformCacheRef.current.keys().next().value;
+          if (oldest) transformCacheRef.current.delete(oldest);
+        }
+        transformCacheRef.current.set(cacheKey, entry);
+        applyCached(entry);
+      })
+      .catch(() => {
+        if (!cancelled) setTransformError('Could not reach translation service.');
+      })
+      .finally(() => {
+        if (!cancelled) setTransformLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    liveTrack?.id,
+    settings.scriptDisplay,
+    settings.showTranslation,
+    settings.translationLang,
+  ]);
 
   const applyTrack = useCallback(
     (nextTrack: SongTrack, startMs = 0, playNow = true) => {
@@ -532,7 +651,7 @@ export default function App() {
       {/* Full-bleed Live Wallpaper Canvas (starts in Lens + Wallpaper Mode) */}
       <div className="fixed inset-0 z-0">
         <WallpaperCanvas
-          track={track}
+          track={displayTrack}
           settings={settings}
           isPlaying={isPlaying}
           timeRef={timeRef}
@@ -594,13 +713,13 @@ export default function App() {
         aria-label={settingsOpen ? 'Close settings' : 'Open settings'}
         aria-expanded={settingsOpen}
         title="Settings"
-        className={`fixed top-4 right-4 z-[60] p-2.5 rounded-xl backdrop-blur-md border transition-all ${
+        className={`fixed top-4 right-4 z-[60] p-2 rounded-lg backdrop-blur-md border transition-all ${
           settingsOpen
-            ? 'bg-white text-[#040916] border-white opacity-100'
-            : 'bg-[#040916]/55 hover:bg-[#040916]/85 text-white border-white/15 opacity-55 hover:opacity-100 focus-visible:opacity-100'
+            ? 'bg-white text-zinc-950 border-white opacity-100'
+            : 'bg-black/60 hover:bg-black/85 text-zinc-200 border-white/10 opacity-60 hover:opacity-100 focus-visible:opacity-100'
         }`}
       >
-        <Settings size={17} />
+        <Settings size={16} />
       </button>
 
       {/* Optional Playback Dock (hidden by default in wallpaper mode, toggle in Settings or press H) */}
@@ -653,6 +772,13 @@ export default function App() {
             if (patch.mode && patch.mode !== prev.mode) {
               setModeFlashKey((k) => k + 1);
             }
+            if (patch.translationLang && patch.translationLang !== prev.translationLang) {
+              setLiveTrack((t) =>
+                t
+                  ? { ...t, lines: t.lines.map((l) => ({ ...l, translation: undefined })) }
+                  : t
+              );
+            }
             return { ...prev, ...patch };
           })
         }
@@ -664,6 +790,8 @@ export default function App() {
         analyzingAi={analyzingAi}
         aiError={aiError}
         onAnalyzeWithAi={() => void handleAnalyzeWithAi()}
+        transformLoading={transformLoading}
+        transformError={transformError}
         detectedBpm={track?.mood.bpm ?? 98}
         currentMs={currentMs}
         onSeek={handleSeek}

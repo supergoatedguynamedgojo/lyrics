@@ -234,7 +234,8 @@ export function computeSquareWordLayout(
   boxSize: number,
   allowBoxed: boolean,
   manualScale: number,
-  measure: TextMeasureFn
+  measure: TextMeasureFn,
+  isRtl = false
 ): { words: PosterWordBox[]; bounds: { x: number; y: number; size: number } } {
   const words = line.words;
   const clampedScale = Math.max(0.75, Math.min(1.25, manualScale));
@@ -375,25 +376,31 @@ export function computeSquareWordLayout(
     const rh = r.rowHeight * vScale;
     const rw = r.rowWidth * vScale;
     const baselineY = curTop + rh * 0.82;
-    let curX = centerX - rw * 0.5;
+    let curX = isRtl ? centerX + rw * 0.5 : centerX - rw * 0.5;
 
     for (const item of r.items) {
       const fontSize = item.fontSize * vScale;
       const letterSpacing = item.letterSpacing * vScale;
       const width = item.width * vScale;
       const boxPad = item.role === 'boxed' ? fontSize * 0.17 : 0;
-      const wordX = curX + boxPad;
+      const glyphW =
+        allowBoxed && item.role === 'hero' && matchWordGlyph(item.word.text)
+          ? fontSize * 0.92
+          : 0;
+      const slotSpan = width + boxPad * 2 + glyphW;
+      const wordX = isRtl ? curX - boxPad - width : curX + boxPad;
 
       // Measure syllables proportionally inside the placed word width
       const syllWidths = item.word.syllables.map((s) =>
         Math.max(1, measure(s.text, fontSize, item.weight, item.italic, letterSpacing) * item.scaleX)
       );
       const sumSw = syllWidths.reduce((a, b) => a + b, 0) || 1;
-      let sx = wordX;
+      let sx = isRtl ? wordX + width : wordX;
       const syllableBoxes = item.word.syllables.map((s, si) => {
         const sw = (syllWidths[si] / sumSw) * width;
-        const box = { text: s.text, x: sx, width: sw, startMs: s.startMs, endMs: s.endMs };
-        sx += sw;
+        const bx = isRtl ? sx - sw : sx;
+        const box = { text: s.text, x: bx, width: sw, startMs: s.startMs, endMs: s.endMs };
+        sx = isRtl ? sx - sw : sx + sw;
         return box;
       });
 
@@ -441,13 +448,9 @@ export function computeSquareWordLayout(
         syllableBoxes,
       });
 
-      curX +=
-        width +
-        boxPad * 2 +
-        (allowBoxed && item.role === 'hero' && matchWordGlyph(item.word.text)
-          ? fontSize * 0.92
-          : 0) +
-        r.gap * vScale;
+      curX = isRtl
+        ? curX - slotSpan - r.gap * vScale
+        : curX + slotSpan + r.gap * vScale;
     }
 
     curTop += rh + finalRowGap;
@@ -841,7 +844,8 @@ export function computeConstellationPath(
   line: LyricLine,
   width: number,
   height: number,
-  manualScale = 1
+  manualScale = 1,
+  isRtl = false
 ): ConstellationWordNode[] {
   const words = line.words;
   const n = words.length;
@@ -856,14 +860,14 @@ export function computeConstellationPath(
   // Deterministic seed based on line index so each line forms a unique star chart
   const seed = (line.index + 1) * 1.41;
 
-  // Curated zigzag constellation offsets that resemble Image 2 while strictly preserving left-to-right singing order
+  // Curated zigzag constellation offsets that resemble Image 2 while strictly preserving reading order (LTR or RTL)
   const patternY = [0.68, 0.02, 0.44, -0.34, -0.10, -0.62, -0.72, -0.26, 0.14];
 
   return words.map((word, idx) => {
     const t = n === 1 ? 0.5 : idx / (n - 1);
-    // Gentle non-uniform horizontal spacing gives a dramatic isolated lead star like `needle`
+    // Gentle non-uniform horizontal spacing gives a dramatic isolated lead star
     const warpedT = n >= 4 ? Math.pow(t, 0.88) : t;
-    const xBase = marginX + warpedT * spanX;
+    const xBase = isRtl ? marginX + (1 - warpedT) * spanX : marginX + warpedT * spanX;
 
     const pIdx = idx % patternY.length;
     const zigY =

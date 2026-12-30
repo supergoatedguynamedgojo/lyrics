@@ -7,10 +7,11 @@ import crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { fetchBestSongLyrics, searchSongs } from './server/lyricsService';
+import { fetchBestSongLyrics, lookupArtworkUrl, searchSongs } from './server/lyricsService';
 import { buildDirectoryZip } from './server/zipHelper';
 import { DEMO_TRACKS } from './src/utils/demoTracks';
 import { createMoodProfile } from './src/utils/moods';
+import { TRANSLATION_LANGUAGES, transliterateFallback } from './src/utils/rtlAndScript';
 import type {
   LiveBridgeCommandAction,
   LiveBridgePayload,
@@ -287,12 +288,29 @@ app.get('/api/health', (_req, res) => {
 
 const ALLOWED_ARTWORK_HOSTS = [
   'mzstatic.com',
+  'apple.com',
   '126.net',
   '163.com',
   'scdn.co',
+  'spotifycdn.com',
   'googleusercontent.com',
   'ytimg.com',
+  'ggpht.com',
   'dzcdn.net',
+  'deezer.com',
+  'qpic.cn',
+  'gtimg.cn',
+  'qq.com',
+  'kgimg.com',
+  'kugou.com',
+  'last.fm',
+  'fastly.net',
+  'fbcdn.net',
+  'bcbits.com',
+  'sndcdn.com',
+  'coverartarchive.org',
+  'archive.org',
+  'wikimedia.org',
 ];
 
 function isAllowedArtworkHost(hostname: string): boolean {
@@ -300,9 +318,30 @@ function isAllowedArtworkHost(hostname: string): boolean {
   return ALLOWED_ARTWORK_HOSTS.some((domain) => lower === domain || lower.endsWith(`.${domain}`));
 }
 
+const ARTWORK_BIN_CACHE_MAX = 120;
+const ARTWORK_BIN_TTL_MS = 12 * 60 * 60 * 1000;
+const artworkBinCache = new Map<string, { buf: Buffer; contentType: string; expiresAt: number }>();
+const inFlightArtworkBin = new Map<string, Promise<{ buf: Buffer; contentType: string } | { status: number; error: string }>>();
+
+app.get('/api/artwork-lookup', async (req, res) => {
+  const title = typeof req.query.title === 'string' ? req.query.title.trim().slice(0, 140) : '';
+  const artist = typeof req.query.artist === 'string' ? req.query.artist.trim().slice(0, 140) : '';
+  if (!title) {
+    res.status(400).json({ error: 'Title is required.' });
+    return;
+  }
+  try {
+    const artworkUrl = await lookupArtworkUrl(title, artist);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json({ artworkUrl });
+  } catch {
+    res.json({ artworkUrl: null });
+  }
+});
+
 app.get('/api/artwork-proxy', async (req, res) => {
   const raw = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-  if (!raw || raw.length > 600) {
+  if (!raw || raw.length > 700) {
     res.status(400).json({ error: 'Invalid artwork URL.' });
     return;
   }
@@ -313,36 +352,98 @@ app.get('/api/artwork-proxy', async (req, res) => {
     res.status(400).json({ error: 'Malformed artwork URL.' });
     return;
   }
+  if (parsed.protocol === 'http:') {
+    parsed.protocol = 'https:';
+  }
   if (parsed.protocol !== 'https:' || !isAllowedArtworkHost(parsed.hostname)) {
     res.status(403).json({ error: 'Artwork host not permitted.' });
     return;
   }
 
-  try {
-    const upstream = await fetch(parsed.toString(), {
-      headers: { 'User-Agent': 'Lyricframe/1.0' },
-      signal: AbortSignal.timeout(5500),
-      redirect: 'error',
-    });
-    if (!upstream.ok) {
-      res.status(upstream.status).json({ error: 'Upstream artwork unavailable.' });
-      return;
-    }
-    const ct = upstream.headers.get('content-type') || '';
-    if (!ct.startsWith('image/')) {
-      res.status(415).json({ error: 'Upstream resource is not an image.' });
-      return;
-    }
-    const arrayBuf = await upstream.arrayBuffer();
-    if (arrayBuf.byteLength > 4 * 1024 * 1024) {
-      res.status(413).json({ error: 'Artwork exceeds size limit.' });
-      return;
-    }
-    res.setHeader('Content-Type', ct);
+  const normalizedUrl = parsed.toString();
+  const cached = artworkBinCache.get(normalizedUrl);
+  if (cached && Date.now() < cached.expiresAt) {
+    artworkBinCache.delete(normalizedUrl);
+    artworkBinCache.set(normalizedUrl, cached);
+    res.setHeader('Content-Type', cached.contentType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.send(Buffer.from(arrayBuf));
-  } catch {
-    res.status(502).json({ error: 'Failed to proxy artwork.' });
+    res.setHeader('X-Artwork-Cache', 'HIT');
+    res.send(cached.buf);
+    return;
+  }
+  if (cached) artworkBinCache.delete(normalizedUrl);
+
+  let task = inFlightArtworkBin.get(normalizedUrl);
+  if (!task) {
+    task = (async () => {
+      try {
+        const upstream = await fetch(normalizedUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; Lyricframe/1.0)',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+          signal: AbortSignal.timeout(6500),
+          redirect: 'follow',
+        });
+        if (upstream.url) {
+          try {
+            const finalUrl = new URL(upstream.url);
+            if (finalUrl.protocol !== 'https:' || !isAllowedArtworkHost(finalUrl.hostname)) {
+              return { status: 403, error: 'Redirect artwork host not permitted.' };
+            }
+          } catch {
+            return { status: 502, error: 'Invalid redirect URL.' };
+          }
+        }
+        if (!upstream.ok) {
+          return { status: upstream.status, error: 'Upstream artwork unavailable.' };
+        }
+        const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+        const ct = rawCt.startsWith('image/')
+          ? rawCt.split(';')[0]
+          : normalizedUrl.endsWith('.png')
+            ? 'image/png'
+            : normalizedUrl.endsWith('.webp')
+              ? 'image/webp'
+              : 'image/jpeg';
+        const arrayBuf = await upstream.arrayBuffer();
+        if (arrayBuf.byteLength === 0) {
+          return { status: 502, error: 'Empty artwork response.' };
+        }
+        if (arrayBuf.byteLength > 5 * 1024 * 1024) {
+          return { status: 413, error: 'Artwork exceeds size limit.' };
+        }
+        const buf = Buffer.from(arrayBuf);
+        while (artworkBinCache.size >= ARTWORK_BIN_CACHE_MAX) {
+          const oldest = artworkBinCache.keys().next().value;
+          if (!oldest) break;
+          artworkBinCache.delete(oldest);
+        }
+        artworkBinCache.set(normalizedUrl, {
+          buf,
+          contentType: ct,
+          expiresAt: Date.now() + ARTWORK_BIN_TTL_MS,
+        });
+        return { buf, contentType: ct };
+      } catch {
+        return { status: 502, error: 'Failed to proxy artwork.' };
+      }
+    })();
+    inFlightArtworkBin.set(normalizedUrl, task);
+  }
+
+  try {
+    const result = await task;
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Artwork-Cache', 'MISS');
+    res.send(result.buf);
+  } finally {
+    inFlightArtworkBin.delete(normalizedUrl);
   }
 });
 
@@ -534,6 +635,170 @@ Identify the 1 to 3 strongest continuous song sections (Peak Chorus, Emotional B
     res.status(502).json({
       error: 'AI mood analysis failed. Check GEMINI_API_KEY in Settings > Secrets or retry shortly.',
     });
+  }
+});
+
+// Server-side lyrics romanization (Latin transliteration) & translation
+const transformCache = new Map<string, { romanized: string[]; translations: string[]; provider: string }>();
+
+async function fallbackTranslateLines(lines: string[], targetLang: string): Promise<string[]> {
+  // Batch with newline delimiter via public translate endpoint (chunks of ~18 lines to stay well under URL limits)
+  const out = new Array<string>(lines.length).fill('');
+  const chunkSize = 18;
+  for (let start = 0; start < lines.length; start += chunkSize) {
+    const slice = lines.slice(start, start + chunkSize);
+    const joined = slice.join('\n');
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 Lyricframe/1.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as unknown;
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const full = (data[0] as unknown[])
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('');
+        const split = full.split('\n');
+        for (let i = 0; i < slice.length; i++) {
+          out[start + i] = (split[i] ?? '').trim() || slice[i];
+        }
+        continue;
+      }
+    } catch {
+      // Fallback: leave original text for this chunk if upstream unreachable
+    }
+    for (let i = 0; i < slice.length; i++) {
+      out[start + i] = slice[i];
+    }
+  }
+  return out;
+}
+
+app.post('/api/lyrics/transform', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+    const artist = typeof body.artist === 'string' ? body.artist.trim().slice(0, 120) : '';
+    const rawLines: unknown[] = Array.isArray(body.lines) ? body.lines.slice(0, 160) : [];
+    const wantRomanize = Boolean(body.romanize);
+    const wantTranslate = Boolean(body.translate);
+    const rawLang = typeof body.targetLang === 'string' ? body.targetLang.trim().toLowerCase() : 'en';
+    const langMeta = TRANSLATION_LANGUAGES.find((l) => l.code === rawLang) ?? TRANSLATION_LANGUAGES[0];
+
+    const lines = rawLines.map((item) =>
+      typeof item === 'string' ? item.slice(0, 260) : ''
+    );
+    if (lines.length === 0 || (!wantRomanize && !wantTranslate)) {
+      res.status(400).json({ error: 'Provide lyric lines and at least one transform option.' });
+      return;
+    }
+
+    const cacheKey = crypto
+      .createHash('sha1')
+      .update(`${langMeta.code}|${wantRomanize ? 1 : 0}|${wantTranslate ? 1 : 0}|${lines.join('\n')}`)
+      .digest('hex');
+
+    const cached = transformCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    let romanized: string[] = lines.map((l) => l);
+    let translations: string[] = lines.map(() => '');
+    let provider = 'fallback';
+
+    if (ai) {
+      try {
+        const numbered = lines.map((text, idx) => `${idx}: ${text}`).join('\n');
+        const tasks: string[] = [];
+        if (wantRomanize) {
+          tasks.push(
+            '- "romanized": natural phonetic Latin transliteration (Roman Urdu, Roman Arabic, Romaji, Pinyin, Romanized Korean/Hindi/etc.) for EVERY line in exact index order. Keep lines that are already plain Latin script unchanged.'
+          );
+        }
+        if (wantTranslate) {
+          tasks.push(
+            `- "translations": natural, poetic translation into ${langMeta.label} (${langMeta.code}) for EVERY line in exact index order.`
+          );
+        }
+
+        const prompt = `Transform these song lyrics line-by-line while strictly preserving line count (${lines.length}) and order.
+Song: "${title || 'Untitled'}" by "${artist || 'Unknown'}"
+
+Tasks:
+${tasks.join('\n')}
+
+Indexed lyrics:
+${numbered}
+
+Return JSON with arrays of exact length ${lines.length}.`;
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                romanized: { type: 'array', items: { type: 'string' } },
+                translations: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['romanized', 'translations'],
+            },
+          },
+        });
+
+        const rawText = interaction.output_text?.trim();
+        if (rawText) {
+          const parsed = JSON.parse(rawText) as {
+            romanized?: unknown[];
+            translations?: unknown[];
+          };
+          if (wantRomanize && Array.isArray(parsed.romanized) && parsed.romanized.length > 0) {
+            romanized = lines.map((orig, i) => {
+              const v = parsed.romanized?.[i];
+              return typeof v === 'string' && v.trim() ? v.trim() : transliterateFallback(orig);
+            });
+          }
+          if (wantTranslate && Array.isArray(parsed.translations) && parsed.translations.length > 0) {
+            translations = lines.map((orig, i) => {
+              const v = parsed.translations?.[i];
+              return typeof v === 'string' && v.trim() ? v.trim() : orig;
+            });
+          }
+          provider = 'gemini';
+        }
+      } catch (err) {
+        console.warn('Gemini transform fallback triggered:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (provider !== 'gemini') {
+      if (wantRomanize) {
+        romanized = lines.map((l) => transliterateFallback(l));
+      }
+      if (wantTranslate) {
+        translations = await fallbackTranslateLines(lines, langMeta.code);
+      }
+      provider = wantTranslate ? 'translate-fallback' : 'phonetic-fallback';
+    }
+
+    const result = { romanized, translations, provider };
+    if (transformCache.size >= 40) {
+      const oldest = transformCache.keys().next().value;
+      if (oldest) transformCache.delete(oldest);
+    }
+    transformCache.set(cacheKey, result);
+    res.json(result);
+  } catch (err) {
+    console.error('Lyrics transform error:', err);
+    res.status(502).json({ error: 'Could not romanize or translate lyrics.' });
   }
 });
 

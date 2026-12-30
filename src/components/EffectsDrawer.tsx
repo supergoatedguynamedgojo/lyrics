@@ -1,32 +1,16 @@
 import { useEffect, useRef } from 'react';
 import gsap from 'gsap';
-import {
-  Flame,
-  Waves,
-  Star,
-  Wind,
-  Zap,
-  Feather,
-  X,
-  Mic,
-  Upload,
-  Volume2,
-  Loader2,
-  Wand2,
-  LayoutGrid,
-  Disc3,
-  Sparkles,
-  Focus,
-  RotateCcw,
-} from 'lucide-react';
+import { X, Loader2 } from 'lucide-react';
 import type {
   AudioSourceMode,
   FontStyle,
   LyricLayout,
-  VisualMode,
+  ScriptDisplayMode,
+  TextDirection,
   VisualSettings,
 } from '../types/lyrics';
 import { VISUAL_MODES } from '../utils/moods';
+import { TRANSLATION_LANGUAGES } from '../utils/rtlAndScript';
 
 interface EffectsDrawerProps {
   open: boolean;
@@ -41,35 +25,35 @@ interface EffectsDrawerProps {
   analyzingAi: boolean;
   aiError: string | null;
   onAnalyzeWithAi: () => void;
+  transformLoading?: boolean;
+  transformError?: string | null;
   detectedBpm: number;
 }
 
-const MODE_ICONS: Record<VisualMode, React.ReactNode> = {
-  inferno: <Flame size={15} />,
-  tide: <Waves size={15} />,
-  constellation: <Star size={15} />,
-  aurora: <Wind size={15} />,
-  storm: <Zap size={15} />,
-  noir: <Feather size={15} />,
-};
-
-const LAYOUT_OPTIONS: {
-  id: LyricLayout;
-  label: string;
-  desc: string;
-  icon: React.ReactNode;
-}[] = [
-  { id: 'lens', label: 'Lens', desc: 'Vertical focus flow', icon: <Focus size={15} /> },
-  { id: 'aura', label: 'Aura', desc: 'Album card & scroll', icon: <Disc3 size={15} /> },
-  { id: 'square', label: 'Poster', desc: 'Editorial square type', icon: <LayoutGrid size={15} /> },
-  { id: 'stars', label: 'Stars', desc: 'Constellation chart', icon: <Sparkles size={15} /> },
+const LAYOUT_OPTIONS: { id: LyricLayout; label: string }[] = [
+  { id: 'lens', label: 'Lens' },
+  { id: 'aura', label: 'Aura' },
+  { id: 'square', label: 'Poster' },
+  { id: 'stars', label: 'Stars' },
 ];
 
-const FONT_OPTIONS: { id: FontStyle; label: string; sample: string; family: string }[] = [
-  { id: 'inter-tight', label: 'Inter Tight', sample: 'Aa', family: '"Inter Tight", system-ui, sans-serif' },
-  { id: 'jakarta', label: 'Jakarta Sans', sample: 'Aa', family: '"Plus Jakarta Sans", system-ui, sans-serif' },
-  { id: 'bricolage', label: 'Bricolage', sample: 'Aa', family: '"Bricolage Grotesque", system-ui, sans-serif' },
-  { id: 'instrument', label: 'Instrument Serif', sample: 'Aa', family: '"Instrument Serif", Georgia, serif' },
+const SCRIPT_OPTIONS: { id: ScriptDisplayMode; label: string }[] = [
+  { id: 'original', label: 'Original' },
+  { id: 'romanized', label: 'Romanized' },
+  { id: 'both', label: 'Both' },
+];
+
+const DIRECTION_OPTIONS: { id: TextDirection; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'ltr', label: 'LTR' },
+  { id: 'rtl', label: 'RTL' },
+];
+
+const FONT_OPTIONS: { id: FontStyle; label: string; family: string }[] = [
+  { id: 'inter-tight', label: 'Inter Tight', family: '"Inter Tight", system-ui, sans-serif' },
+  { id: 'jakarta', label: 'Jakarta Sans', family: '"Plus Jakarta Sans", system-ui, sans-serif' },
+  { id: 'bricolage', label: 'Bricolage', family: '"Bricolage Grotesque", system-ui, sans-serif' },
+  { id: 'instrument', label: 'Instrument Serif', family: '"Instrument Serif", Georgia, serif' },
 ];
 
 export function EffectsContent({
@@ -83,6 +67,8 @@ export function EffectsContent({
   analyzingAi,
   aiError,
   onAnalyzeWithAi,
+  transformLoading = false,
+  transformError = null,
   detectedBpm,
 }: Omit<EffectsDrawerProps, 'open' | 'onClose'>) {
   const handleResetTuning = () => {
@@ -102,315 +88,318 @@ export function EffectsContent({
 
   return (
     <div className="space-y-6">
-        {/* 1. Layout Chooser (Hero Placement) */}
-        <section className="lf-fx-section">
-          <div className="flex items-center justify-between mb-2.5">
-            <h3 className="text-xs font-semibold text-slate-100">Lyric Layout</h3>
-            <span className="text-[11px] text-slate-400">Live switch</span>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            {LAYOUT_OPTIONS.map((lay) => {
-              const active = settings.layout === lay.id;
-              return (
-                <button
-                  key={lay.id}
-                  type="button"
-                  onClick={() => onChange({ layout: lay.id })}
-                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-200 ${
-                    active
-                      ? 'bg-white/18 border-white/40 text-white shadow-[0_6px_22px_rgba(0,0,0,0.28)] scale-[1.01]'
-                      : 'bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/10 hover:border-white/20'
-                  }`}
-                >
-                  <span
-                    className="mt-0.5 shrink-0 p-1.5 rounded-lg"
-                    style={{
-                      backgroundColor: active ? 'var(--lf-accent)' : 'rgba(255,255,255,0.08)',
-                      color: active ? '#040916' : '#E2E8F0',
-                    }}
-                  >
-                    {lay.icon}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold leading-tight">{lay.label}</div>
-                    <div className="text-[11px] text-slate-400 leading-tight mt-1 truncate">
-                      {lay.desc}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+      {/* Layout */}
+      <section className="space-y-2.5">
+        <SectionLabel>Layout</SectionLabel>
+        <SegmentedRow
+          options={LAYOUT_OPTIONS}
+          value={settings.layout}
+          onChange={(layout) => onChange({ layout })}
+        />
+      </section>
 
-        {/* 2. Atmosphere Mode Grid with Dual Color Swatch */}
-        <section className="lf-fx-section border-t border-white/10 pt-4">
-          <div className="flex items-center justify-between mb-2.5">
-            <h3 className="text-xs font-semibold text-slate-100">Atmosphere Mode</h3>
-            <button
-              type="button"
-              onClick={onAnalyzeWithAi}
-              disabled={analyzingAi}
-              className="flex items-center gap-1.5 text-xs font-medium hover:text-white transition-colors disabled:opacity-50 whitespace-nowrap"
-              style={{ color: 'var(--lf-accent)' }}
-            >
-              {analyzingAi ? <Loader2 size={12} className="animate-spin" /> : <Wand2 size={12} />}
-              <span>{analyzingAi ? 'Analyzing...' : 'Auto Mood'}</span>
-            </button>
-          </div>
-          {aiError && (
-            <p className="text-xs text-rose-300 mb-2.5 leading-relaxed">{aiError}</p>
+      {/* Atmosphere */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5">
+        <div className="flex items-center justify-between">
+          <SectionLabel>Atmosphere</SectionLabel>
+          <button
+            type="button"
+            onClick={onAnalyzeWithAi}
+            disabled={analyzingAi}
+            className="text-[11px] text-zinc-400 hover:text-white transition-colors disabled:opacity-40 flex items-center gap-1"
+          >
+            {analyzingAi && <Loader2 size={11} className="animate-spin" />}
+            <span>{analyzingAi ? 'Matching...' : 'Auto'}</span>
+          </button>
+        </div>
+        {aiError && <p className="text-[11px] text-rose-400 leading-relaxed">{aiError}</p>}
+        <div className="grid grid-cols-3 gap-1.5">
+          {VISUAL_MODES.map((m) => {
+            const active = settings.mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onChange({ mode: m.id, fontStyle: m.defaultFont })}
+                className={`flex items-center gap-2 px-2.5 py-2 rounded-md border text-xs transition-colors ${
+                  active
+                    ? 'bg-white text-zinc-950 border-white font-medium'
+                    : 'bg-transparent text-zinc-400 border-white/[0.08] hover:border-white/20 hover:text-zinc-200'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: active ? '#18181b' : m.palette.accent }}
+                />
+                <span className="truncate">{m.shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Language & Script */}
+      <section className="space-y-3 border-t border-white/[0.07] pt-5">
+        <div className="flex items-center justify-between">
+          <SectionLabel>Language &amp; Script</SectionLabel>
+          {transformLoading && (
+            <span className="flex items-center gap-1 text-[11px] text-zinc-500">
+              <Loader2 size={10} className="animate-spin" />
+              <span>Updating</span>
+            </span>
           )}
-          <div className="grid grid-cols-2 gap-2">
-            {VISUAL_MODES.map((m) => {
-              const active = settings.mode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onChange({ mode: m.id, fontStyle: m.defaultFont })}
-                  className={`relative overflow-hidden flex items-start gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-200 ${
-                    active
-                      ? 'bg-white/15 border-white/38 text-white shadow-[0_6px_20px_rgba(0,0,0,0.28)]'
-                      : 'bg-white/[0.04] border-white/8 text-slate-300 hover:bg-white/10 hover:border-white/18'
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-0 top-0 h-[2px]"
-                    style={{
-                      background: `linear-gradient(90deg, ${m.palette.accent}, ${m.palette.secondary})`,
-                      opacity: active ? 1 : 0.42,
-                    }}
-                  />
-                  <span
-                    className="mt-0.5 shrink-0"
-                    style={{ color: active ? '#FFFFFF' : m.palette.accent }}
-                  >
-                    {MODE_ICONS[m.id]}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate">{m.label}</div>
-                    <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                      {m.wipeStyle}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        </div>
 
-        {/* 3. Blurred Acrylic Album Backdrop & Light Haze */}
-        <section className="lf-fx-section space-y-3 border-t border-white/10 pt-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-slate-100">Acrylic Backdrop &amp; Haze</h3>
-            <span className="text-[11px] text-slate-400">All effects</span>
-          </div>
-          <ToggleRow
-            label="Blurred acrylic album backdrop"
-            checked={settings.showAlbumBackdrop}
-            onToggle={() => onChange({ showAlbumBackdrop: !settings.showAlbumBackdrop })}
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-zinc-500">Script</div>
+          <SegmentedRow
+            options={SCRIPT_OPTIONS}
+            value={settings.scriptDisplay}
+            onChange={(scriptDisplay) => onChange({ scriptDisplay })}
           />
-          <SliderRow
-            label="Backdrop Blur"
-            value={settings.albumBlur}
-            display={`${Math.round(settings.albumBlur)} px`}
-            min={8}
-            max={80}
-            step={2}
-            onChange={(v) => onChange({ albumBlur: v })}
-          />
-          <SliderRow
-            label="Color Haze & Bokeh Orbs"
-            value={settings.coverTintStrength}
-            display={`${Math.round(settings.coverTintStrength * 100)}%`}
-            min={0}
-            max={1}
-            step={0.05}
-            onChange={(v) => onChange({ coverTintStrength: v })}
-          />
-          <ToggleRow
-            label="Subtle 35mm film grain"
-            checked={settings.filmGrain}
-            onToggle={() => onChange({ filmGrain: !settings.filmGrain })}
-          />
-        </section>
+        </div>
 
-        {/* 4. Typography with Actual Font Previews */}
-        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
-          <h3 className="text-xs font-semibold text-slate-100">Typography</h3>
-          <div className="grid grid-cols-2 gap-1.5">
-            {FONT_OPTIONS.map((f) => {
-              const active = settings.fontStyle === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => onChange({ fontStyle: f.id })}
-                  className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left transition-all ${
-                    active
-                      ? 'bg-white/18 border-white/35 text-white'
-                      : 'bg-white/[0.04] border-white/8 text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <span
-                    className="text-base font-bold leading-none shrink-0 w-6 text-center"
-                    style={{ fontFamily: f.family, color: active ? 'var(--lf-accent)' : '#CBD5E1' }}
-                  >
-                    {f.sample}
-                  </span>
-                  <span className="text-xs font-medium truncate" style={{ fontFamily: f.family }}>
-                    {f.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        <ToggleRow
+          label="Show translation"
+          checked={settings.showTranslation}
+          onToggle={() => onChange({ showTranslation: !settings.showTranslation })}
+        />
 
-        {/* 5. Fine Sliders with Reset */}
-        <section className="lf-fx-section space-y-3.5 border-t border-white/10 pt-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-slate-100">Simulation Tuning</h3>
-            <button
-              type="button"
-              onClick={handleResetTuning}
-              className="flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-white transition-colors"
+        {settings.showTranslation && (
+          <label className="flex items-center justify-between gap-3 text-xs">
+            <span className="text-zinc-400">Translate to</span>
+            <select
+              value={settings.translationLang}
+              onChange={(e) => onChange({ translationLang: e.target.value })}
+              aria-label="Translation language"
+              className="bg-zinc-900/90 border border-white/12 rounded-md px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-white/35"
             >
-              <RotateCcw size={11} />
-              <span>Reset</span>
-            </button>
-          </div>
-
-          <SliderRow
-            label="Lyric Scale"
-            value={settings.manualWordScale}
-            display={`${Math.round(settings.manualWordScale * 100)}%`}
-            min={0.75}
-            max={1.35}
-            step={0.05}
-            onChange={(v) => onChange({ manualWordScale: v })}
-          />
-          <SliderRow
-            label="Wipe Intensity"
-            value={settings.wipeIntensity}
-            display={`${Math.round(settings.wipeIntensity * 100)}%`}
-            min={0.35}
-            max={1.6}
-            step={0.05}
-            onChange={(v) => onChange({ wipeIntensity: v })}
-          />
-          <SliderRow
-            label="Particle Density"
-            value={settings.particleDensity}
-            display={`${Math.round(settings.particleDensity * 100)}%`}
-            min={0.25}
-            max={1.5}
-            step={0.05}
-            onChange={(v) => onChange({ particleDensity: v })}
-          />
-          <SliderRow
-            label="Beat Reactivity"
-            value={settings.reactiveStrength}
-            display={`${Math.round(settings.reactiveStrength * 100)}%`}
-            min={0.2}
-            max={1.6}
-            step={0.05}
-            onChange={(v) => onChange({ reactiveStrength: v })}
-          />
-          <SliderRow
-            label="Sync Offset"
-            value={settings.audioOffsetMs}
-            display={`${settings.audioOffsetMs > 0 ? '+' : ''}${(settings.audioOffsetMs / 1000).toFixed(2)}s`}
-            min={-2000}
-            max={2000}
-            step={50}
-            onChange={(v) => onChange({ audioOffsetMs: v })}
-          />
-          <SliderRow
-            label="Tempo Override"
-            value={settings.bpmOverride ?? detectedBpm}
-            display={`${settings.bpmOverride ?? detectedBpm} BPM`}
-            min={64}
-            max={164}
-            step={1}
-            onChange={(v) => onChange({ bpmOverride: v })}
-          />
-        </section>
-
-        {/* 6. Display Options */}
-        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
-          <h3 className="text-xs font-semibold text-slate-100">Display Options</h3>
-          <ToggleRow
-            label="Loop best song part"
-            checked={settings.autoPeakLoop}
-            onToggle={() => onChange({ autoPeakLoop: !settings.autoPeakLoop })}
-          />
-          <ToggleRow
-            label="Auto-match mood on song load"
-            checked={settings.autoMoodSync}
-            onToggle={() => onChange({ autoMoodSync: !settings.autoMoodSync })}
-          />
-          <ToggleRow
-            label="Hide playback bar in wallpaper mode"
-            checked={settings.hidePlayerInWallpaper}
-            onToggle={() =>
-              onChange({ hidePlayerInWallpaper: !settings.hidePlayerInWallpaper })
-            }
-          />
-        </section>
-
-        {/* 7. Audio Reactivity Input */}
-        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
-          <h3 className="text-xs font-semibold text-slate-100">Beat Source</h3>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-white/[0.06]">
-            <button
-              type="button"
-              onClick={() => onAudioModeChange('pulse')}
-              className={`py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-                audioMode === 'pulse' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Auto Pulse
-            </button>
-            <button
-              type="button"
-              disabled={!hasPreviewUrl}
-              onClick={() => onAudioModeChange('preview')}
-              className={`py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-35 ${
-                audioMode === 'preview' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Volume2 size={12} />
-              <span>Preview</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onAudioModeChange('mic')}
-              className={`py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
-                audioMode === 'mic' ? 'bg-white text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Mic size={12} />
-              <span>Mic</span>
-            </button>
-          </div>
-          <label className="flex items-center justify-center gap-2 w-full py-2 px-3 rounded-xl border border-dashed border-white/20 hover:border-white/40 text-xs text-slate-200 cursor-pointer transition-colors">
-            <Upload size={13} />
-            <span>Load local audio file for real FFT sync</span>
-            <input
-              type="file"
-              accept="audio/*"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) onUploadAudio(file);
-              }}
-            />
+              {TRANSLATION_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code} className="bg-zinc-950 text-zinc-100">
+                  {lang.label}
+                </option>
+              ))}
+            </select>
           </label>
-          {audioError && <p className="text-xs text-rose-300 leading-relaxed">{audioError}</p>}
-        </section>
+        )}
+
+        <div className="space-y-1.5 pt-0.5">
+          <div className="text-[11px] text-zinc-500">Text direction</div>
+          <SegmentedRow
+            options={DIRECTION_OPTIONS}
+            value={settings.textDirection}
+            onChange={(textDirection) => onChange({ textDirection })}
+          />
+        </div>
+
+        {transformError && (
+          <p className="text-[11px] text-rose-400 leading-relaxed">{transformError}</p>
+        )}
+      </section>
+
+      {/* Backdrop */}
+      <section className="space-y-3 border-t border-white/[0.07] pt-5">
+        <SectionLabel>Backdrop</SectionLabel>
+        <ToggleRow
+          label="Blurred acrylic album art"
+          checked={settings.showAlbumBackdrop}
+          onToggle={() => onChange({ showAlbumBackdrop: !settings.showAlbumBackdrop })}
+        />
+        <SliderRow
+          label="Blur"
+          value={settings.albumBlur}
+          display={`${Math.round(settings.albumBlur)}px`}
+          min={8}
+          max={80}
+          step={2}
+          onChange={(v) => onChange({ albumBlur: v })}
+        />
+        <SliderRow
+          label="Color haze & orbs"
+          value={settings.coverTintStrength}
+          display={`${Math.round(settings.coverTintStrength * 100)}%`}
+          min={0}
+          max={1}
+          step={0.05}
+          onChange={(v) => onChange({ coverTintStrength: v })}
+        />
+        <ToggleRow
+          label="Film grain"
+          checked={settings.filmGrain}
+          onToggle={() => onChange({ filmGrain: !settings.filmGrain })}
+        />
+      </section>
+
+      {/* Typography */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5">
+        <SectionLabel>Typography</SectionLabel>
+        <div className="grid grid-cols-2 gap-1.5">
+          {FONT_OPTIONS.map((f) => {
+            const active = settings.fontStyle === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => onChange({ fontStyle: f.id })}
+                className={`px-3 py-2 rounded-md border text-left text-xs transition-colors truncate ${
+                  active
+                    ? 'bg-white text-zinc-950 border-white font-medium'
+                    : 'bg-transparent text-zinc-400 border-white/[0.08] hover:border-white/20 hover:text-zinc-200'
+                }`}
+                style={{ fontFamily: f.family }}
+              >
+                {f.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Tuning */}
+      <section className="space-y-3.5 border-t border-white/[0.07] pt-5">
+        <div className="flex items-center justify-between">
+          <SectionLabel>Tuning</SectionLabel>
+          <button
+            type="button"
+            onClick={handleResetTuning}
+            className="text-[11px] text-zinc-500 hover:text-white transition-colors"
+          >
+            Reset
+          </button>
+        </div>
+
+        <SliderRow
+          label="Lyric scale"
+          value={settings.manualWordScale}
+          display={`${Math.round(settings.manualWordScale * 100)}%`}
+          min={0.75}
+          max={1.35}
+          step={0.05}
+          onChange={(v) => onChange({ manualWordScale: v })}
+        />
+        <SliderRow
+          label="Wipe intensity"
+          value={settings.wipeIntensity}
+          display={`${Math.round(settings.wipeIntensity * 100)}%`}
+          min={0.35}
+          max={1.6}
+          step={0.05}
+          onChange={(v) => onChange({ wipeIntensity: v })}
+        />
+        <SliderRow
+          label="Particles"
+          value={settings.particleDensity}
+          display={`${Math.round(settings.particleDensity * 100)}%`}
+          min={0.25}
+          max={1.5}
+          step={0.05}
+          onChange={(v) => onChange({ particleDensity: v })}
+        />
+        <SliderRow
+          label="Beat reactivity"
+          value={settings.reactiveStrength}
+          display={`${Math.round(settings.reactiveStrength * 100)}%`}
+          min={0.2}
+          max={1.6}
+          step={0.05}
+          onChange={(v) => onChange({ reactiveStrength: v })}
+        />
+        <SliderRow
+          label="Sync offset"
+          value={settings.audioOffsetMs}
+          display={`${settings.audioOffsetMs > 0 ? '+' : ''}${(settings.audioOffsetMs / 1000).toFixed(2)}s`}
+          min={-2000}
+          max={2000}
+          step={50}
+          onChange={(v) => onChange({ audioOffsetMs: v })}
+        />
+        <SliderRow
+          label="Tempo"
+          value={settings.bpmOverride ?? detectedBpm}
+          display={`${settings.bpmOverride ?? detectedBpm} bpm`}
+          min={64}
+          max={164}
+          step={1}
+          onChange={(v) => onChange({ bpmOverride: v })}
+        />
+      </section>
+
+      {/* Display */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5">
+        <SectionLabel>Display</SectionLabel>
+        <ToggleRow
+          label="Loop best part"
+          checked={settings.autoPeakLoop}
+          onToggle={() => onChange({ autoPeakLoop: !settings.autoPeakLoop })}
+        />
+        <ToggleRow
+          label="Auto-match mood on load"
+          checked={settings.autoMoodSync}
+          onToggle={() => onChange({ autoMoodSync: !settings.autoMoodSync })}
+        />
+        <ToggleRow
+          label="Hide playback bar"
+          checked={settings.hidePlayerInWallpaper}
+          onToggle={() =>
+            onChange({ hidePlayerInWallpaper: !settings.hidePlayerInWallpaper })
+          }
+        />
+      </section>
+
+      {/* Beat Source */}
+      <section className="space-y-2.5 border-t border-white/[0.07] pt-5 pb-1">
+        <SectionLabel>Beat Source</SectionLabel>
+        <div className="grid grid-cols-3 p-0.5 rounded-md border border-white/[0.09] bg-white/[0.02]">
+          <button
+            type="button"
+            onClick={() => onAudioModeChange('pulse')}
+            className={`py-1.5 text-xs rounded transition-colors ${
+              audioMode === 'pulse'
+                ? 'bg-white text-zinc-950 font-medium'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Pulse
+          </button>
+          <button
+            type="button"
+            disabled={!hasPreviewUrl}
+            onClick={() => onAudioModeChange('preview')}
+            className={`py-1.5 text-xs rounded transition-colors disabled:opacity-30 ${
+              audioMode === 'preview'
+                ? 'bg-white text-zinc-950 font-medium'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Preview
+          </button>
+          <button
+            type="button"
+            onClick={() => onAudioModeChange('mic')}
+            className={`py-1.5 text-xs rounded transition-colors ${
+              audioMode === 'mic'
+                ? 'bg-white text-zinc-950 font-medium'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Mic
+          </button>
+        </div>
+        <label className="block w-full py-2 px-3 rounded-md border border-white/[0.1] hover:border-white/25 text-center text-xs text-zinc-300 hover:text-white cursor-pointer transition-colors">
+          <span>Upload audio file</span>
+          <input
+            type="file"
+            accept="audio/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onUploadAudio(file);
+            }}
+          />
+        </label>
+        {audioError && <p className="text-[11px] text-rose-400 leading-relaxed">{audioError}</p>}
+      </section>
     </div>
   );
 }
@@ -424,13 +413,8 @@ export function EffectsDrawer(props: EffectsDrawerProps) {
     const ctx = gsap.context(() => {
       gsap.fromTo(
         panelRef.current,
-        { x: 42, opacity: 0, scale: 0.98 },
-        { x: 0, opacity: 1, scale: 1, duration: 0.42, ease: 'expo.out' }
-      );
-      gsap.fromTo(
-        '.lf-fx-section',
-        { y: 14, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.36, stagger: 0.05, delay: 0.06, ease: 'power3.out' }
+        { x: 24, opacity: 0 },
+        { x: 0, opacity: 1, duration: 0.28, ease: 'power3.out' }
       );
     }, panelRef);
     return () => ctx.revert();
@@ -442,26 +426,66 @@ export function EffectsDrawer(props: EffectsDrawerProps) {
     <aside
       ref={panelRef}
       aria-label="Wallpaper effects and typography settings"
-      className="fixed top-16 right-4 bottom-24 w-[min(368px,calc(100vw-2rem))] z-40 rounded-2xl bg-[#040916]/88 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
+      className="fixed top-14 right-4 bottom-20 w-[min(352px,calc(100vw-2rem))] z-40 rounded-xl bg-black/82 backdrop-blur-2xl border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.68)] flex flex-col overflow-hidden"
     >
-      <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
-        <div>
-          <h2 className="text-sm font-semibold text-white">Effects &amp; Cover Theme</h2>
-          <p className="text-xs text-slate-400 mt-0.5">Atmosphere, blurred artwork &amp; wipe physics</p>
-        </div>
+      <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.08]">
+        <h2 className="text-[13px] font-medium text-white">Effects</h2>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close effects panel"
-          className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+          className="p-1.5 -mr-1.5 rounded-md text-zinc-500 hover:text-white hover:bg-white/[0.06] transition-colors"
         >
-          <X size={16} />
+          <X size={15} />
         </button>
       </div>
-      <div className="flex-1 overflow-y-auto lf-scroll px-5 py-4">
+      <div className="flex-1 overflow-y-auto lf-scroll px-5 py-5">
         <EffectsContent {...props} />
       </div>
     </aside>
+  );
+}
+
+function SectionLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+      {children}
+    </h3>
+  );
+}
+
+function SegmentedRow<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: { id: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div
+      className="grid p-0.5 rounded-md border border-white/[0.09] bg-white/[0.02]"
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+    >
+      {options.map((opt) => {
+        const active = value === opt.id;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onChange(opt.id)}
+            className={`py-1.5 text-xs rounded transition-colors whitespace-nowrap ${
+              active
+                ? 'bg-white text-zinc-950 font-medium'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -483,10 +507,10 @@ function SliderRow({
   onChange: (v: number) => void;
 }) {
   return (
-    <label className="block space-y-1.5">
+    <label className="block space-y-2">
       <div className="flex items-center justify-between text-xs">
-        <span className="text-slate-300">{label}</span>
-        <span className="font-mono tabular-nums text-slate-400">{display}</span>
+        <span className="text-zinc-300">{label}</span>
+        <span className="font-mono tabular-nums text-[11px] text-zinc-500">{display}</span>
       </div>
       <input
         type="range"
@@ -516,16 +540,21 @@ function ToggleRow({
       role="switch"
       aria-checked={checked}
       onClick={onToggle}
-      className="w-full flex items-center justify-between py-1 text-left"
+      className="w-full flex items-center justify-between py-0.5 text-left group"
     >
-      <span className="text-xs text-slate-300">{label}</span>
+      <span className="text-xs text-zinc-300 group-hover:text-white transition-colors">
+        {label}
+      </span>
       <span
-        className="relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors"
-        style={{ backgroundColor: checked ? 'var(--lf-accent)' : 'rgba(255,255,255,0.16)' }}
+        className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full border transition-colors ${
+          checked
+            ? 'bg-white border-white'
+            : 'bg-white/[0.06] border-white/[0.14]'
+        }`}
       >
         <span
-          className={`inline-block h-3.5 w-3.5 rounded-full bg-slate-950 transform transition-transform mt-[3px] ${
-            checked ? 'translate-x-[18px]' : 'translate-x-[3px]'
+          className={`inline-block h-3 w-3 rounded-full transform transition-transform mt-[2px] ${
+            checked ? 'translate-x-[16px] bg-zinc-950' : 'translate-x-[2px] bg-zinc-400'
           }`}
         />
       </span>

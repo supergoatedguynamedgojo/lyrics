@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import gsap from 'gsap';
 import { Disc3 } from 'lucide-react';
 import type { SongTrack } from '../types/lyrics';
-import type { CoverTheme } from '../utils/coverPalette';
+import { getProxiedArtworkUrl, type CoverTheme } from '../utils/coverPalette';
 
 interface SongRevealOverlayProps {
   track: SongTrack | null;
@@ -112,9 +112,16 @@ export function SongRevealOverlay({
             >
               {track.artworkUrl ? (
                 <img
-                  src={track.artworkUrl}
+                  src={getProxiedArtworkUrl(track.artworkUrl)}
                   alt=""
                   referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (track.artworkUrl && img.dataset.fallback !== '1') {
+                      img.dataset.fallback = '1';
+                      img.src = track.artworkUrl;
+                    }
+                  }}
                   className="w-full h-full object-cover"
                 />
               ) : (

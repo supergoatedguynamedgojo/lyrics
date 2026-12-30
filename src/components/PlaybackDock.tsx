@@ -1,6 +1,7 @@
 import { Play, Pause, SkipBack, SkipForward, Square, Columns2, Sparkles, Focus, Music } from 'lucide-react';
 import type { LyricLayout, SongTrack, VisualMode } from '../types/lyrics';
 import { formatTimeMs } from '../utils/lyricsParser';
+import { getProxiedArtworkUrl } from '../utils/coverPalette';
 
 interface PlaybackDockProps {
   track: SongTrack | null;
@@ -140,9 +141,16 @@ export function PlaybackDock({
             <div className="w-9 h-9 rounded-lg overflow-hidden shrink-0 bg-white/8 border border-white/12 flex items-center justify-center">
               {track?.artworkUrl ? (
                 <img
-                  src={track.artworkUrl}
+                  src={getProxiedArtworkUrl(track.artworkUrl)}
                   alt={track.title}
                   referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (track.artworkUrl && img.dataset.fallback !== '1') {
+                      img.dataset.fallback = '1';
+                      img.src = track.artworkUrl;
+                    }
+                  }}
                   className="w-full h-full object-cover"
                 />
               ) : (

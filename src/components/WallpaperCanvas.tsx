@@ -137,6 +137,8 @@ export function WallpaperCanvas({
     };
   }, [beatEngine, timeRef]);
 
+  const coverCacheRef = useRef(new Map<string, { image: HTMLImageElement; theme: CoverTheme }>());
+
   // Extract dominant theme color & blurred live backdrop whenever song/artwork/mode changes
   useEffect(() => {
     let cancelled = false;
@@ -148,19 +150,55 @@ export function WallpaperCanvas({
       track?.artist ?? 'Live Standby',
       settings.mode
     );
+
+    const artUrl = track?.artworkUrl?.trim() || '';
+    const cacheKey = artUrl || (track ? `lookup|${track.title}|${track.artist}` : '');
+
+    if (cacheKey) {
+      const hit = coverCacheRef.current.get(cacheKey);
+      if (hit) {
+        coverImageRef.current = hit.image;
+        coverThemeRef.current = hit.theme;
+        engine.setCoverVisuals(hit.image, hit.theme, settingsRef.current.albumBlur);
+        onThemeRef.current?.(hit.theme);
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+
     coverImageRef.current = null;
     coverThemeRef.current = fallback;
     engine.setCoverVisuals(null, fallback, settingsRef.current.albumBlur);
     onThemeRef.current?.(fallback);
 
-    if (track?.artworkUrl) {
-      void extractCoverThemeFromImage(track.artworkUrl).then((res) => {
+    const applyResolvedArtwork = (url: string, keyToStore: string) => {
+      void extractCoverThemeFromImage(url).then((res) => {
         if (cancelled || !res || !engineRef.current) return;
+        const resolvedTheme = res.theme;
+        if (coverCacheRef.current.size >= 24) {
+          const oldest = coverCacheRef.current.keys().next().value;
+          if (oldest) coverCacheRef.current.delete(oldest);
+        }
+        coverCacheRef.current.set(keyToStore, { image: res.image, theme: resolvedTheme });
         coverImageRef.current = res.image;
-        coverThemeRef.current = res.theme;
-        engineRef.current.setCoverVisuals(res.image, res.theme, settingsRef.current.albumBlur);
-        onThemeRef.current?.(res.theme);
+        coverThemeRef.current = resolvedTheme;
+        engineRef.current.setCoverVisuals(res.image, resolvedTheme, settingsRef.current.albumBlur);
+        onThemeRef.current?.(resolvedTheme);
       });
+    };
+
+    if (artUrl) {
+      applyResolvedArtwork(artUrl, artUrl);
+    } else if (track?.title) {
+      const params = new URLSearchParams({ title: track.title, artist: track.artist || '' });
+      void fetch(`/api/artwork-lookup?${params.toString()}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { artworkUrl?: string | null } | null) => {
+          if (cancelled || !data?.artworkUrl) return;
+          applyResolvedArtwork(data.artworkUrl, cacheKey);
+        })
+        .catch(() => {});
     }
 
     return () => {
