@@ -81,6 +81,7 @@ export function WallpaperCanvas({
     let rafId = 0;
     let lastTs = performance.now();
     let lastUiReport = 0;
+    let lastReportedMs = -1;
 
     const loop = (now: number) => {
       const dtSec = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
@@ -116,8 +117,11 @@ export function WallpaperCanvas({
         hidePlayerRef.current
       );
 
-      if (now - lastUiReport > 85) {
+      // Only notify React when time moved meaningfully (keeps idle/wallpaper mode free of React re-renders)
+      const uiInterval = hidePlayerRef.current ? 240 : 100;
+      if (now - lastUiReport > uiInterval && Math.abs(timeRef.current - lastReportedMs) >= 12) {
         lastUiReport = now;
+        lastReportedMs = timeRef.current;
         onTickRef.current?.(timeRef.current);
       }
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseBestLyrics,
   parseLrcLyrics,
+  parseLyricsfileYaml,
   parsePlainLyrics,
   parseYrcLyrics,
   splitWordIntoSyllables,
@@ -25,6 +26,16 @@ import {
   partitionWordsIntoRows,
 } from './posterLayout';
 import { buildTrackFromRawLyrics, resolveTrackFromResponse } from './rawLyricsToTrack';
+import {
+  computeConstellationEnvelope,
+  computeLineState,
+  computeStarReveal,
+  computeSyllableState,
+  computeWordState,
+  getSyncDisplayMode,
+  getSyncTierLabel,
+  syncTierRank,
+} from './syncDisplay';
 
 test('splitWordIntoSyllables preserves full word reconstruction', () => {
   const words = ['constellation', 'burning', 'fire', 'water', 'ocean', 'shine', 'a'];
@@ -304,3 +315,218 @@ test('matchWordGlyph maps iconic lyric words and Lens mode assigns boxed anchor 
   assert.equal(lensRoles[1], 'hero');
   assert.equal(lensRoles[2], 'boxed');
 });
+
+test('parseBestLyrics strictly prefers syllable > word > line > plain across all sources', () => {
+  // Word-only YRC (no split syllables) MUST lose to syllable-synced enhancedLrc
+  const wordOnlyYrc = [
+    '[1000,2000](1000,500,0)Falling (1500,500,0)down',
+    '[3200,2000](3200,500,0)Bright (3700,500,0)lights',
+  ].join('\n');
+  const syllableElrc = [
+    '[00:01.00]<00:01.00>Fal<00:01.25>ling <00:01.55>down',
+    '[00:03.20]<00:03.20>Bright <00:03.70>lights',
+  ].join('\n');
+  const res = parseBestLyrics({
+    yrc: wordOnlyYrc,
+    enhancedLrc: syllableElrc,
+    lrc: '[00:01.00]Falling down\n[00:03.20]Bright lights',
+    plain: 'Falling down\nBright lights',
+  });
+  assert.equal(res.syncTier, 'syllable');
+  assert.equal(res.lines[0].words[0].syllables.length, 2);
+
+  // Word-only YRC beats standard line-synced LRC
+  const wordVsLine = parseBestLyrics({
+    yrc: wordOnlyYrc,
+    lrc: '[00:01.00]Falling down\n[00:03.20]Bright lights',
+  });
+  assert.equal(wordVsLine.syncTier, 'word');
+
+  // klyric syllable beats standard LRC
+  const klyricSyll = [
+    '[1000,2000](1000,300,0)Mid(1300,300,0)night (1600,400,0)glow',
+    '[3200,2000](3200,500,0)Stay (3700,500,0)here',
+  ].join('\n');
+  const kRes = parseBestLyrics({
+    klyric: klyricSyll,
+    lrc: '[00:01.00]Midnight glow\n[00:03.20]Stay here',
+  });
+  assert.equal(kRes.syncTier, 'syllable');
+
+  // Ordering sanity
+  assert.ok(syncTierRank('syllable') > syncTierRank('word'));
+  assert.ok(syncTierRank('word') > syncTierRank('line'));
+  assert.ok(syncTierRank('line') > syncTierRank('plain'));
+
+  assert.equal(getSyncDisplayMode('syllable'), 'syllable');
+  assert.equal(getSyncDisplayMode('word'), 'word');
+  assert.equal(getSyncDisplayMode('line'), 'line');
+  assert.equal(getSyncDisplayMode('plain'), 'line');
+  assert.equal(getSyncTierLabel('syllable'), 'Syllable Sync');
+  assert.equal(getSyncTierLabel('word'), 'Word Sync');
+  assert.equal(getSyncTierLabel('line'), 'Line Sync');
+});
+
+test('syllable, word, and line timing states distinguish upcoming, active, and past accurately', () => {
+  const syl = { startMs: 1000, endMs: 1400 };
+  assert.equal(computeSyllableState(syl, 800).state, 'upcoming');
+  const mid = computeSyllableState(syl, 1200);
+  assert.equal(mid.state, 'active');
+  assert.ok(mid.progress > 0.49 && mid.progress < 0.51);
+  assert.ok(mid.pulse > 0.99);
+  assert.equal(computeSyllableState(syl, 1500).state, 'past');
+
+  assert.equal(computeWordState({ startMs: 500, endMs: 1500 }, 1000).state, 'active');
+  assert.equal(computeLineState({ startMs: 1000, endMs: 4000 }, 4500).state, 'past');
+});
+
+test('computeConstellationEnvelope and computeStarReveal drive smooth fade-in, hold, and fade-out', () => {
+  const startEnv = computeConstellationEnvelope(0, 4000, 6500, 1000);
+  assert.equal(startEnv.alpha, 0);
+  assert.equal(startEnv.fadePhase, 'in');
+  assert.ok(startEnv.driftY > 0);
+
+  const holdEnv = computeConstellationEnvelope(1.2, 4000, 6500, 2200);
+  assert.ok(holdEnv.alpha > 0.98);
+  assert.equal(holdEnv.fadePhase, 'hold');
+  assert.ok(holdEnv.threadProgress > 0.98);
+
+  const outEnv = computeConstellationEnvelope(3.7, 4000, 6500, 4700);
+  assert.ok(outEnv.alpha < 0.35, `Expected fade-out during long pause, got ${outEnv.alpha}`);
+  assert.equal(outEnv.fadePhase, 'out');
+  assert.ok(outEnv.driftY < 0);
+
+  const firstStar = computeStarReveal(0.15, 0, 5);
+  const lastStar = computeStarReveal(0.15, 4, 5);
+  assert.ok(firstStar.alpha > lastStar.alpha, 'Expected staggered star reveal left to right');
+  const settledStar = computeStarReveal(1.0, 4, 5);
+  assert.equal(settledStar.alpha, 1);
+  assert.equal(settledStar.scale, 1);
+});
+
+test('parseLyricsfileYaml handles word timings, syllable trailing spaces, quotes, plain fallback, and instrumental', () => {
+  const wordYaml = [
+    'version: "1.0"',
+    'metadata:',
+    '  title: "Night: Glow"',
+    '  duration_ms: 95000',
+    '  instrumental: false',
+    'lines:',
+    '  - text: "Don\'t fade away"',
+    '    start_ms: 1000',
+    '    end_ms: 3600',
+    '    words:',
+    '      - text: "Don\'t"',
+    '        start_ms: 1000',
+    '        end_ms: 1600',
+    '      - text: "fade"',
+    '        start_ms: 1700',
+    '        end_ms: 2500',
+    '      - text: "away"',
+    '        start_ms: 2600',
+    '        end_ms: 3600',
+    '  - text: "Hold the light"',
+    '    start_ms: 4000',
+    '    end_ms: 6200',
+    '    words:',
+    '      - text: "Hold"',
+    '        start_ms: 4000',
+    '        end_ms: 4700',
+    '      - text: "the"',
+    '        start_ms: 4800',
+    '        end_ms: 5200',
+    '      - text: "light"',
+    '        start_ms: 5300',
+    '        end_ms: 6200',
+  ].join('\n');
+
+  const parsedWord = parseLyricsfileYaml(wordYaml, 60_000);
+  assert.ok(parsedWord);
+  assert.equal(parsedWord.syncTier, 'word');
+  assert.equal(parsedWord.isEstimatedTiming, false);
+  assert.equal(parsedWord.durationMs, 95_000);
+  assert.equal(parsedWord.lines[0].text, "Don't fade away");
+  assert.equal(parsedWord.lines[0].words.length, 3);
+  assert.equal(parsedWord.lines[0].words[1].startMs, 1700);
+
+  // Space-delimited syllable chunks inside Lyricsfile YAML promote to syllable tier
+  const syllYaml = [
+    'version: "1.0"',
+    'lines:',
+    '  - text: "Falling stars"',
+    '    start_ms: 1000',
+    '    words:',
+    '      - text: "Fal"',
+    '        start_ms: 1000',
+    '        end_ms: 1300',
+    '      - text: "ling "',
+    '        start_ms: 1300',
+    '        end_ms: 1700',
+    '      - text: "stars"',
+    '        start_ms: 1750',
+    '        end_ms: 2400',
+    '  - text: "Stay here"',
+    '    start_ms: 3000',
+    '    words:',
+    '      - text: "Stay "',
+    '        start_ms: 3000',
+    '        end_ms: 3500',
+    '      - text: "here"',
+    '        start_ms: 3550',
+    '        end_ms: 4200',
+  ].join('\n');
+
+  const parsedSyll = parseLyricsfileYaml(syllYaml, 30_000);
+  assert.ok(parsedSyll);
+  assert.equal(parsedSyll.syncTier, 'syllable');
+  assert.equal(parsedSyll.lines[0].words[0].text, 'Falling');
+  assert.equal(parsedSyll.lines[0].words[0].syllables.length, 2);
+
+  // Plain fallback inside Lyricsfile YAML
+  const plainYaml = [
+    'version: "1.0"',
+    'plain: |',
+    '  First line in plain',
+    '  Second line in plain',
+  ].join('\n');
+  const parsedPlain = parseLyricsfileYaml(plainYaml, 20_000);
+  assert.ok(parsedPlain);
+  assert.equal(parsedPlain.syncTier, 'plain');
+  assert.equal(parsedPlain.lines.length, 2);
+
+  // Instrumental track returns null
+  const instYaml = ['version: "1.0"', 'metadata:', '  instrumental: true'].join('\n');
+  assert.equal(parseLyricsfileYaml(instYaml, 60_000), null);
+
+  // Priority: word-synced Lyricsfile YAML beats standard LRC
+  const best = parseBestLyrics({
+    lyricsfile: wordYaml,
+    lrc: '[00:01.00]Line one\n[00:04.00]Line two',
+  });
+  assert.equal(best.syncTier, 'word');
+  assert.equal(best.lines[0].text, "Don't fade away");
+
+  // Priority: syllable-synced YRC beats word-only Lyricsfile YAML
+  const syllYrc = [
+    '[1000,2000](1000,300,0)Fal(1300,300,0)ling (1600,400,0)down',
+    '[3200,2000](3200,500,0)Stay (3700,500,0)here',
+  ].join('\n');
+  const bestSyll = parseBestLyrics({
+    yrc: syllYrc,
+    lyricsfile: wordYaml,
+    lrc: '[00:01.00]Line one\n[00:04.00]Line two',
+  });
+  assert.equal(bestSyll.syncTier, 'syllable');
+
+  // buildTrackFromRawLyrics labels LRCLIB Lyricsfile accurately
+  const built = buildTrackFromRawLyrics({
+    title: 'Night Glow',
+    artist: 'Test Artist',
+    durationMs: 95_000,
+    lyricsfile: wordYaml,
+  });
+  assert.ok(built);
+  assert.equal(built.syncTier, 'word');
+  assert.equal(built.source, 'LRCLIB Lyricsfile');
+});
+

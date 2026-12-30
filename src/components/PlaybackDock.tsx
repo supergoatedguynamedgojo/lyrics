@@ -56,8 +56,8 @@ export function PlaybackDock({
       : track.syncTier === 'word'
         ? 'Word Sync'
         : track.syncTier === 'line'
-          ? 'Time Sync'
-          : 'Timed Estimate';
+          ? 'Line Sync'
+          : 'Estimated Pacing';
 
   const handleScrub = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!track) return;

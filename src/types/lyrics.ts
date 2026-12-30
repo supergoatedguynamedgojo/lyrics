@@ -132,6 +132,8 @@ export interface LiveBridgePayload {
     previewUrl?: string;
     source?: string;
     yrc?: string | null;
+    klyric?: string | null;
+    lyricsfile?: string | null;
     enhancedLrc?: string | null;
     lrc?: string | null;
     plain?: string | null;

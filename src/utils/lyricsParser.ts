@@ -409,27 +409,445 @@ export function parsePlainLyrics(raw: string, fallbackDurationMs = 180_000): Par
   };
 }
 
+function parseYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    return inner
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
 /**
- * Smart multi-format parser preferring syllable-synced -> word-synced -> time-synced -> plain.
+ * Parses LRCLIB Lyricsfile YAML v1.0 format with optional word- or syllable-level timings:
+ * version: "1.0"
+ * metadata:
+ *   duration_ms: 215000
+ *   instrumental: false
+ * lines:
+ *   - text: "Hello world"
+ *     start_ms: 1200
+ *     end_ms: 4200
+ *     words:
+ *       - text: "Hello"
+ *         start_ms: 1200
+ *         end_ms: 2400
+ */
+export function parseLyricsfileYaml(
+  raw: string,
+  fallbackDurationMs = 180_000
+): ParsedLyricResult | null {
+  if (!raw || !raw.trim()) return null;
+  const cleaned = raw.replace(/^\uFEFF/, '');
+  const rawLines = cleaned.split(/\r?\n/);
+
+  interface RawYamlWord {
+    text: string;
+    startMs?: number;
+    endMs?: number;
+  }
+  interface RawYamlLine {
+    text: string;
+    startMs?: number;
+    endMs?: number;
+    words: RawYamlWord[];
+  }
+
+  let section: 'root' | 'metadata' | 'lines' | 'plain' = 'root';
+  let plainBlockIndent = -1;
+  const plainChunks: string[] = [];
+  let plainInline = '';
+  let durationMsMeta = 0;
+  let instrumental = false;
+
+  const yamlLines: RawYamlLine[] = [];
+  let currentLine: RawYamlLine | null = null;
+  let inWords = false;
+  let wordsIndent = -1;
+  let currentWord: RawYamlWord | null = null;
+
+  const flushWord = () => {
+    if (currentWord && currentLine) {
+      currentLine.words.push(currentWord);
+    }
+    currentWord = null;
+  };
+  const flushLine = () => {
+    flushWord();
+    if (currentLine) {
+      yamlLines.push(currentLine);
+    }
+    currentLine = null;
+    inWords = false;
+    wordsIndent = -1;
+  };
+
+  for (const rLine of rawLines) {
+    const trimmed = rLine.trim();
+    const indent = rLine.length - rLine.trimStart().length;
+
+    if (section === 'plain' && plainBlockIndent >= 0) {
+      if (trimmed === '') {
+        plainChunks.push('');
+        continue;
+      }
+      if (indent > plainBlockIndent) {
+        plainChunks.push(rLine.slice(Math.min(rLine.length, plainBlockIndent + 2)));
+        continue;
+      }
+      // Dropped out of plain block
+      plainBlockIndent = -1;
+      section = 'root';
+    }
+
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') {
+      continue;
+    }
+
+    // Top-level keys
+    if (indent === 0) {
+      flushLine();
+      if (trimmed === 'metadata:') {
+        section = 'metadata';
+        continue;
+      }
+      if (trimmed === 'lines:') {
+        section = 'lines';
+        continue;
+      }
+      if (trimmed.startsWith('plain:')) {
+        const rest = trimmed.slice('plain:'.length).trim();
+        if (rest === '|' || rest === '|-' || rest === '>' || rest === '>-') {
+          section = 'plain';
+          plainBlockIndent = 0;
+        } else {
+          plainInline = parseYamlScalar(rest);
+          section = 'root';
+        }
+        continue;
+      }
+      section = 'root';
+      continue;
+    }
+
+    if (section === 'metadata') {
+      const m = trimmed.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+      if (m) {
+        const k = m[1];
+        const v = m[2].trim();
+        if (k === 'duration_ms') {
+          const n = Number(v);
+          if (Number.isFinite(n) && n > 0) durationMsMeta = Math.round(n);
+        } else if (k === 'instrumental') {
+          instrumental = v.toLowerCase() === 'true';
+        }
+      }
+      continue;
+    }
+
+    if (section === 'lines') {
+      // Detect new word item when inside words:
+      if (inWords && indent >= wordsIndent && trimmed.startsWith('-')) {
+        flushWord();
+        currentWord = { text: '' };
+        const afterDash = trimmed.slice(1).trim();
+        if (afterDash) {
+          const kv = afterDash.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+          if (kv) {
+            if (kv[1] === 'text') currentWord.text = parseYamlScalar(kv[2]);
+            else if (kv[1] === 'start_ms') {
+              const n = Number(kv[2]);
+              if (Number.isFinite(n)) currentWord.startMs = Math.max(0, Math.round(n));
+            } else if (kv[1] === 'end_ms') {
+              const n = Number(kv[2]);
+              if (Number.isFinite(n)) currentWord.endMs = Math.max(0, Math.round(n));
+            }
+          }
+        }
+        continue;
+      }
+
+      // Properties of the active word item
+      if (inWords && currentWord && indent > wordsIndent) {
+        const kv = trimmed.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+        if (kv) {
+          if (kv[1] === 'text') currentWord.text = parseYamlScalar(kv[2]);
+          else if (kv[1] === 'start_ms') {
+            const n = Number(kv[2]);
+            if (Number.isFinite(n)) currentWord.startMs = Math.max(0, Math.round(n));
+          } else if (kv[1] === 'end_ms') {
+            const n = Number(kv[2]);
+            if (Number.isFinite(n)) currentWord.endMs = Math.max(0, Math.round(n));
+          }
+          continue;
+        }
+      }
+
+      // New line item (indent <= wordsIndent or not inside words)
+      if (trimmed.startsWith('-')) {
+        flushLine();
+        currentLine = { text: '', words: [] };
+        const afterDash = trimmed.slice(1).trim();
+        if (afterDash) {
+          const kv = afterDash.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+          if (kv) {
+            if (kv[1] === 'text') currentLine.text = parseYamlScalar(kv[2]);
+            else if (kv[1] === 'start_ms') {
+              const n = Number(kv[2]);
+              if (Number.isFinite(n)) currentLine.startMs = Math.max(0, Math.round(n));
+            } else if (kv[1] === 'end_ms') {
+              const n = Number(kv[2]);
+              if (Number.isFinite(n)) currentLine.endMs = Math.max(0, Math.round(n));
+            }
+          }
+        }
+        continue;
+      }
+
+      // Properties of current line item
+      if (currentLine) {
+        if (trimmed === 'words:' || trimmed === 'words: []') {
+          inWords = trimmed === 'words:';
+          wordsIndent = indent + 2;
+          continue;
+        }
+        const kv = trimmed.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+        if (kv) {
+          inWords = false;
+          if (kv[1] === 'text') currentLine.text = parseYamlScalar(kv[2]);
+          else if (kv[1] === 'start_ms') {
+            const n = Number(kv[2]);
+            if (Number.isFinite(n)) currentLine.startMs = Math.max(0, Math.round(n));
+          } else if (kv[1] === 'end_ms') {
+            const n = Number(kv[2]);
+            if (Number.isFinite(n)) currentLine.endMs = Math.max(0, Math.round(n));
+          }
+        }
+      }
+    }
+  }
+  flushLine();
+
+  if (instrumental) return null;
+
+  const targetDur = Math.max(fallbackDurationMs, durationMsMeta || 0);
+  const validLines = yamlLines.filter(
+    (l) => typeof l.startMs === 'number' && (l.text.trim().length > 0 || l.words.length > 0)
+  );
+
+  if (validLines.length === 0) {
+    const plainText = (plainChunks.join('\n').trim() || plainInline.trim());
+    if (!plainText) return null;
+    return parsePlainLyrics(plainText, targetDur);
+  }
+
+  validLines.sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0));
+
+  let hasAnyTimedWords = false;
+  let multiSyllableDetected = false;
+
+  const parsedLines: LyricLine[] = validLines.map((entry, idx) => {
+    const startMs = entry.startMs ?? 0;
+    const nextStart = validLines[idx + 1]?.startMs;
+    const fallbackText =
+      entry.text.trim() ||
+      entry.words.map((w) => w.text).join('').trim().replace(/\s+/g, ' ');
+    const defaultEnd =
+      typeof entry.endMs === 'number' && entry.endMs > startMs
+        ? entry.endMs
+        : nextStart && nextStart > startMs
+          ? Math.max(startMs + 400, nextStart - 60)
+          : startMs + Math.max(2200, Math.min(5500, fallbackText.length * 120));
+
+    const timedWords = entry.words.filter(
+      (w) => typeof w.startMs === 'number' && w.text.replace(/\s+/g, '').length > 0
+    );
+
+    if (timedWords.length > 0) {
+      hasAnyTimedWords = true;
+      const usesSpaceDelimiters = timedWords.some((w) => /^\s|\s$/.test(w.text));
+
+      if (usesSpaceDelimiters) {
+        const words: LyricWord[] = [];
+        let curSylls: LyricSyllable[] = [];
+        let curText = '';
+        const pushWord = () => {
+          const clean = curText.trim();
+          if (!clean || curSylls.length === 0) {
+            curSylls = [];
+            curText = '';
+            return;
+          }
+          if (curSylls.length > 1) multiSyllableDetected = true;
+          words.push({
+            text: clean,
+            startMs: curSylls[0].startMs,
+            endMs: curSylls[curSylls.length - 1].endMs,
+            syllables: curSylls,
+          });
+          curSylls = [];
+          curText = '';
+        };
+        for (let i = 0; i < timedWords.length; i++) {
+          const tw = timedWords[i];
+          const wStart = tw.startMs ?? startMs;
+          const nextWStart = timedWords[i + 1]?.startMs;
+          const wEnd =
+            typeof tw.endMs === 'number' && tw.endMs > wStart
+              ? tw.endMs
+              : Math.max(wStart + 50, nextWStart ?? defaultEnd);
+          const startsSpace = /^\s/.test(tw.text);
+          const endsSpace = /\s$/.test(tw.text);
+          if (startsSpace && curSylls.length > 0) pushWord();
+          const tokClean = tw.text.trim();
+          if (tokClean) {
+            curSylls.push({ text: tokClean, startMs: wStart, endMs: wEnd });
+            curText += tw.text;
+          }
+          if (endsSpace) pushWord();
+        }
+        pushWord();
+
+        const joined = entry.text.trim() || words.map((w) => w.text).join(' ');
+        const endMs = Math.max(defaultEnd, words[words.length - 1]?.endMs ?? defaultEnd);
+        return {
+          index: idx,
+          text: joined,
+          startMs,
+          endMs,
+          words,
+          energy: 0.5,
+        };
+      }
+
+      const words: LyricWord[] = timedWords.map((tw, wi) => {
+        const wStart = tw.startMs ?? startMs;
+        const nextWStart = timedWords[wi + 1]?.startMs;
+        const wEnd =
+          typeof tw.endMs === 'number' && tw.endMs > wStart
+            ? tw.endMs
+            : Math.max(wStart + 60, nextWStart ?? defaultEnd);
+        const clean = tw.text.trim();
+        return {
+          text: clean,
+          startMs: wStart,
+          endMs: wEnd,
+          syllables: [{ text: clean, startMs: wStart, endMs: wEnd }],
+        };
+      });
+      const joined = entry.text.trim() || words.map((w) => w.text).join(' ');
+      const endMs = Math.max(defaultEnd, words[words.length - 1]?.endMs ?? defaultEnd);
+      return {
+        index: idx,
+        text: joined,
+        startMs,
+        endMs,
+        words,
+        energy: 0.5,
+      };
+    }
+
+    const words = buildWordsForLine(fallbackText, startMs, defaultEnd);
+    return {
+      index: idx,
+      text: fallbackText,
+      startMs,
+      endMs: Math.max(startMs + 400, defaultEnd),
+      words,
+      energy: 0.5,
+    };
+  });
+
+  const lastEnd = parsedLines[parsedLines.length - 1].endMs;
+  const syncTier: SyncTier = hasAnyTimedWords
+    ? multiSyllableDetected
+      ? 'syllable'
+      : 'word'
+    : 'line';
+
+  return {
+    lines: parsedLines,
+    syncTier,
+    isEstimatedTiming: !hasAnyTimedWords,
+    durationMs: Math.max(targetDur, lastEnd + 3500),
+    offsetMs: 0,
+  };
+}
+
+const TIER_SCORE: Record<SyncTier, number> = {
+  syllable: 3,
+  word: 2,
+  line: 1,
+  plain: 0,
+};
+
+/**
+ * Smart multi-format parser enforcing strict priority:
+ * syllable-synced -> word-synced -> line-synced -> plain.
+ * Evaluates all supplied candidates so e.g. a syllable-synced ELRC or
+ * word-synced Lyricsfile YAML beats a line-synced LRC rather than stopping early.
  */
 export function parseBestLyrics(
-  sources: { yrc?: string | null; enhancedLrc?: string | null; lrc?: string | null; plain?: string | null },
+  sources: {
+    yrc?: string | null;
+    klyric?: string | null;
+    lyricsfile?: string | null;
+    enhancedLrc?: string | null;
+    lrc?: string | null;
+    plain?: string | null;
+  },
   durationMs = 180_000
 ): ParsedLyricResult {
+  const candidates: { result: ParsedLyricResult; pref: number }[] = [];
+
   if (sources.yrc) {
     const yrcParsed = parseYrcLyrics(sources.yrc, durationMs);
-    if (yrcParsed && yrcParsed.lines.length >= 2) return yrcParsed;
+    if (yrcParsed && yrcParsed.lines.length >= 2) {
+      candidates.push({ result: yrcParsed, pref: 5 });
+    }
+  }
+  if (sources.lyricsfile) {
+    const yamlParsed = parseLyricsfileYaml(sources.lyricsfile, durationMs);
+    if (yamlParsed && yamlParsed.lines.length >= 2) {
+      candidates.push({ result: yamlParsed, pref: 4 });
+    }
+  }
+  if (sources.klyric) {
+    const kParsed = parseYrcLyrics(sources.klyric, durationMs);
+    if (kParsed && kParsed.lines.length >= 2) {
+      candidates.push({ result: kParsed, pref: 3 });
+    }
   }
   if (sources.enhancedLrc) {
     const elrc = parseLrcLyrics(sources.enhancedLrc, durationMs);
-    if (elrc && elrc.lines.length >= 2 && (elrc.syncTier === 'syllable' || elrc.syncTier === 'word')) {
-      return elrc;
+    if (elrc && elrc.lines.length >= 2) {
+      candidates.push({ result: elrc, pref: 2 });
     }
   }
   if (sources.lrc) {
     const lrc = parseLrcLyrics(sources.lrc, durationMs);
-    if (lrc && lrc.lines.length >= 2) return lrc;
+    if (lrc && lrc.lines.length >= 2) {
+      candidates.push({ result: lrc, pref: 1 });
+    }
   }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      const rankDiff = TIER_SCORE[b.result.syncTier] - TIER_SCORE[a.result.syncTier];
+      if (rankDiff !== 0) return rankDiff;
+      return b.pref - a.pref;
+    });
+    return candidates[0].result;
+  }
+
   return parsePlainLyrics(sources.plain ?? '', durationMs);
 }
 

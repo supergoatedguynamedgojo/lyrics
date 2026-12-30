@@ -48,9 +48,7 @@ const MODE_ICONS: Record<VisualMode, React.ReactNode> = {
   noir: <Feather size={15} />,
 };
 
-export function EffectsDrawer({
-  open,
-  onClose,
+export function EffectsContent({
   settings,
   onChange,
   audioMode,
@@ -62,50 +60,9 @@ export function EffectsDrawer({
   aiError,
   onAnalyzeWithAi,
   detectedBpm,
-}: EffectsDrawerProps) {
-  const panelRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!open || !panelRef.current) return;
-    const ctx = gsap.context(() => {
-      gsap.fromTo(
-        panelRef.current,
-        { x: 42, opacity: 0, scale: 0.98 },
-        { x: 0, opacity: 1, scale: 1, duration: 0.42, ease: 'expo.out' }
-      );
-      gsap.fromTo(
-        '.lf-fx-section',
-        { y: 14, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.36, stagger: 0.05, delay: 0.06, ease: 'power3.out' }
-      );
-    }, panelRef);
-    return () => ctx.revert();
-  }, [open]);
-
-  if (!open) return null;
-
+}: Omit<EffectsDrawerProps, 'open' | 'onClose'>) {
   return (
-    <aside
-      ref={panelRef}
-      aria-label="Wallpaper effects and typography settings"
-      className="fixed top-16 right-4 bottom-24 w-[min(368px,calc(100vw-2rem))] z-40 rounded-2xl bg-[#040916]/88 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
-    >
-      <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
-        <div>
-          <h2 className="text-sm font-semibold text-white">Effects &amp; Cover Theme</h2>
-          <p className="text-xs text-slate-400 mt-0.5">Atmosphere, blurred artwork &amp; wipe physics</p>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close effects panel"
-          className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-        >
-          <X size={16} />
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto lf-scroll px-5 py-4 space-y-6">
+    <div className="space-y-6">
         {/* Visual Mode Grid */}
         <section className="lf-fx-section">
           <div className="flex items-center justify-between mb-2.5">
@@ -378,6 +335,55 @@ export function EffectsDrawer({
           </label>
           {audioError && <p className="text-xs text-rose-300 leading-relaxed">{audioError}</p>}
         </section>
+    </div>
+  );
+}
+
+export function EffectsDrawer(props: EffectsDrawerProps) {
+  const { open, onClose } = props;
+  const panelRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open || !panelRef.current) return;
+    const ctx = gsap.context(() => {
+      gsap.fromTo(
+        panelRef.current,
+        { x: 42, opacity: 0, scale: 0.98 },
+        { x: 0, opacity: 1, scale: 1, duration: 0.42, ease: 'expo.out' }
+      );
+      gsap.fromTo(
+        '.lf-fx-section',
+        { y: 14, opacity: 0 },
+        { y: 0, opacity: 1, duration: 0.36, stagger: 0.05, delay: 0.06, ease: 'power3.out' }
+      );
+    }, panelRef);
+    return () => ctx.revert();
+  }, [open]);
+
+  if (!open) return null;
+
+  return (
+    <aside
+      ref={panelRef}
+      aria-label="Wallpaper effects and typography settings"
+      className="fixed top-16 right-4 bottom-24 w-[min(368px,calc(100vw-2rem))] z-40 rounded-2xl bg-[#040916]/88 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
+    >
+      <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
+        <div>
+          <h2 className="text-sm font-semibold text-white">Effects &amp; Cover Theme</h2>
+          <p className="text-xs text-slate-400 mt-0.5">Atmosphere, blurred artwork &amp; wipe physics</p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close effects panel"
+          className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+        >
+          <X size={16} />
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto lf-scroll px-5 py-4">
+        <EffectsContent {...props} />
       </div>
     </aside>
   );

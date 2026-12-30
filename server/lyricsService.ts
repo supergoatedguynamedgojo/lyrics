@@ -11,7 +11,13 @@ interface LrcLibRecord {
   duration?: number;
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
+  lyricsfile?: string | null;
   instrumental?: boolean;
+  // v2 beta summary availability flags (no lyrics text returned)
+  hasWordSync?: boolean;
+  hasSyncedLyrics?: boolean;
+  hasPlainLyrics?: boolean;
+  _isV2Summary?: boolean;
 }
 
 interface NetEaseSong {
@@ -40,6 +46,13 @@ const DEFAULT_HEADERS = {
   Accept: 'application/json',
 };
 
+const LRCLIB_HEADERS = {
+  'User-Agent': 'Lyricframe/1.0 (https://lyricframe.local)',
+  'X-User-Agent': 'Lyricframe/1.0 (https://lyricframe.local)',
+  'Lrclib-Client': 'Lyricframe/1.0 (https://lyricframe.local)',
+  Accept: 'application/json',
+};
+
 const NETEASE_HEADERS = {
   'User-Agent':
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -62,17 +75,39 @@ function normKey(title: string, artist: string): string {
   return `${norm(title)}|${norm(artist)}`;
 }
 
+function parseRetryAfterMs(headerVal: string | null): number {
+  if (!headerVal) return 1000;
+  const trimmed = headerVal.trim();
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(4000, Math.max(200, Math.round(secs * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(4000, Math.max(200, dateMs - Date.now()));
+  }
+  return 1000;
+}
+
 async function safeFetchJson<T>(
   url: string,
   headers: Record<string, string> = DEFAULT_HEADERS,
-  timeoutMs = 5500
+  timeoutMs = 5500,
+  retriesLeft = 1
 ): Promise<T | null> {
   try {
     const res = await fetch(url, {
       headers,
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if ((res.status === 429 || res.status === 503) && retriesLeft > 0) {
+      const waitMs = parseRetryAfterMs(res.headers.get('retry-after'));
+      await new Promise((r) => setTimeout(r, waitMs));
+      return safeFetchJson<T>(url, headers, timeoutMs, retriesLeft - 1);
+    }
     if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('json')) return null;
     return (await res.json()) as T;
   } catch {
     return null;
@@ -104,9 +139,26 @@ async function searchItunes(query: string): Promise<ItunesItem[]> {
 }
 
 async function searchLrcLib(query: string): Promise<LrcLibRecord[]> {
-  const url = `https://lrclib.net/api/search?${new URLSearchParams({ q: query }).toString()}`;
-  const data = await safeFetchJson<LrcLibRecord[]>(url);
-  return Array.isArray(data) ? data : [];
+  const qs = new URLSearchParams({ q: query }).toString();
+  // Prefer beta /api/v2/search summary endpoint (lighter, exposes hasWordSync)
+  const v2Data = await safeFetchJson<LrcLibRecord[] | { results?: LrcLibRecord[] }>(
+    `https://lrclib.net/api/v2/search?${qs}`,
+    LRCLIB_HEADERS
+  );
+  const v2List = Array.isArray(v2Data)
+    ? v2Data
+    : Array.isArray(v2Data?.results)
+      ? v2Data.results
+      : [];
+  if (v2List.length > 0) {
+    return v2List.map((r) => ({ ...r, _isV2Summary: true }));
+  }
+
+  const v1Data = await safeFetchJson<LrcLibRecord[]>(
+    `https://lrclib.net/api/search?${qs}`,
+    LRCLIB_HEADERS
+  );
+  return Array.isArray(v1Data) ? v1Data : [];
 }
 
 async function searchNetEase(query: string): Promise<NetEaseSong[]> {
@@ -141,7 +193,16 @@ async function fetchNetEaseLyrics(songId: number): Promise<{
 
 async function fetchLrcLibById(id: number): Promise<LrcLibRecord | null> {
   const url = `https://lrclib.net/api/get/${encodeURIComponent(String(id))}`;
-  return safeFetchJson<LrcLibRecord>(url);
+  return safeFetchJson<LrcLibRecord>(url, LRCLIB_HEADERS);
+}
+
+async function resolveLrcLibCandidate(candidate: LrcLibRecord | null): Promise<LrcLibRecord | null> {
+  if (!candidate) return null;
+  if (candidate._isV2Summary && !candidate.syncedLyrics && !candidate.plainLyrics && !candidate.lyricsfile) {
+    const full = await fetchLrcLibById(candidate.id);
+    if (full) return full;
+  }
+  return candidate;
 }
 
 async function fetchLrcLibMatch(
@@ -150,13 +211,38 @@ async function fetchLrcLibMatch(
 ): Promise<LrcLibRecord | null> {
   const params = new URLSearchParams({ track_name: title, artist_name: artist });
   const exact = await safeFetchJson<LrcLibRecord>(
-    `https://lrclib.net/api/get?${params.toString()}`
+    `https://lrclib.net/api/get?${params.toString()}`,
+    LRCLIB_HEADERS
   );
-  if (exact && (exact.syncedLyrics || exact.plainLyrics)) return exact;
+  const exactHasWord = Boolean(
+    exact?.hasWordSync ||
+      (exact?.lyricsfile && /\bwords\s*:/.test(exact.lyricsfile)) ||
+      (exact?.syncedLyrics && /<\d{1,2}:\d{2}/.test(exact.syncedLyrics))
+  );
+  if (exactHasWord) return exact;
 
   const list = await searchLrcLib(`${title} ${artist}`);
-  const withSync = list.find((r) => Boolean(r.syncedLyrics));
-  return withSync ?? list.find((r) => Boolean(r.plainLyrics)) ?? null;
+  const wordHit = list.find((r) =>
+    Boolean(
+      r.hasWordSync ||
+        (r.lyricsfile && /\bwords\s*:/.test(r.lyricsfile)) ||
+        (r.syncedLyrics && /<\d{1,2}:\d{2}/.test(r.syncedLyrics))
+    )
+  );
+  if (wordHit) {
+    const resolved = await resolveLrcLibCandidate(wordHit);
+    if (resolved) return resolved;
+  }
+  if (exact && (exact.lyricsfile || exact.syncedLyrics)) return exact;
+
+  const withSync = list.find((r) => Boolean(r.hasSyncedLyrics || r.syncedLyrics || r.lyricsfile));
+  if (withSync) {
+    const resolved = await resolveLrcLibCandidate(withSync);
+    if (resolved) return resolved;
+  }
+  if (exact && exact.plainLyrics) return exact;
+  const plainHit = list.find((r) => Boolean(r.hasPlainLyrics || r.plainLyrics)) ?? null;
+  return resolveLrcLibCandidate(plainHit);
 }
 
 async function fetchLyricsOvh(title: string, artist: string): Promise<string | null> {
@@ -203,14 +289,19 @@ export async function searchSongs(rawQuery: string): Promise<SearchResultItem[]>
     const title = cleanStr(r.trackName || r.name);
     const artist = cleanStr(r.artistName);
     if (!title || !artist || r.instrumental) continue;
-    const isEnhanced = Boolean(r.syncedLyrics && /<\d{1,2}:\d{2}/.test(r.syncedLyrics));
+    const isEnhanced = Boolean(
+      r.hasWordSync ||
+        (r.lyricsfile && /\bwords\s*:/.test(r.lyricsfile)) ||
+        (r.syncedLyrics && /<\d{1,2}:\d{2}/.test(r.syncedLyrics))
+    );
+    const hasSynced = Boolean(r.hasSyncedLyrics || r.syncedLyrics || r.hasWordSync || r.lyricsfile);
     upsert({
       id: `lrc-${r.id}`,
       title,
       artist,
       album: cleanStr(r.albumName),
       durationMs: Math.round((r.duration ?? 180) * 1000),
-      hasSyncedLyrics: Boolean(r.syncedLyrics),
+      hasSyncedLyrics: hasSynced,
       hasSyllableHint: isEnhanced,
       providers: ['LRCLIB'],
       lrclibId: r.id,
@@ -326,30 +417,53 @@ export async function fetchBestSongLyrics(input: {
   const lrcHasEnhanced = Boolean(
     lrcRecord?.syncedLyrics && /<\d{1,2}:\d{2}/.test(lrcRecord.syncedLyrics)
   );
+  const neLrcHasEnhanced = Boolean(
+    neteaseLyrics.lrc && /<\d{1,2}:\d{2}/.test(neteaseLyrics.lrc)
+  );
 
-  // Priority waterfall:
-  // 1) NetEase YRC (syllable)
-  // 2) LRCLIB Enhanced LRC (syllable/word)
-  // 3) LRCLIB standard synced LRC
-  // 4) NetEase standard LRC
-  // 5) Plain lyrics (LRCLIB or Lyrics.ovh)
+  // Strict priority waterfall:
+  // 1) True syllable sync (NetEase YRC / KLyric / Enhanced LRC)
+  // 2) Word sync (single-word YRC / KLyric / Enhanced LRC)
+  // 3) Line sync (LRCLIB standard LRC / NetEase LRC)
+  // 4) Plain lyrics (LRCLIB / Lyrics.ovh)
+  const enhancedCandidate = lrcHasEnhanced
+    ? lrcRecord?.syncedLyrics
+    : neLrcHasEnhanced
+      ? neteaseLyrics.lrc
+      : null;
+
   let pickedSource = '';
   let parsed = parseBestLyrics(
     {
       yrc: neteaseLyrics.yrc,
-      enhancedLrc: lrcHasEnhanced ? lrcRecord?.syncedLyrics : null,
+      lyricsfile: lrcRecord?.lyricsfile,
+      klyric: neteaseLyrics.klyric,
+      enhancedLrc: enhancedCandidate,
       lrc: lrcRecord?.syncedLyrics ?? neteaseLyrics.lrc,
       plain: lrcRecord?.plainLyrics,
     },
     resolvedDurationMs
   );
 
-  if (neteaseLyrics.yrc && (parsed.syncTier === 'syllable' || parsed.syncTier === 'word')) {
-    pickedSource = 'NetEase YRC';
-  } else if (lrcHasEnhanced && (parsed.syncTier === 'syllable' || parsed.syncTier === 'word')) {
-    pickedSource = 'LRCLIB ELRC';
+  if (parsed.syncTier === 'syllable' || parsed.syncTier === 'word') {
+    if (neteaseLyrics.yrc && parseBestLyrics({ yrc: neteaseLyrics.yrc }, resolvedDurationMs).syncTier === parsed.syncTier) {
+      pickedSource = 'NetEase YRC';
+    } else if (
+      lrcRecord?.lyricsfile &&
+      parseBestLyrics({ lyricsfile: lrcRecord.lyricsfile }, resolvedDurationMs).syncTier === parsed.syncTier
+    ) {
+      pickedSource = 'LRCLIB Lyricsfile';
+    } else if (neteaseLyrics.klyric && parseBestLyrics({ klyric: neteaseLyrics.klyric }, resolvedDurationMs).syncTier === parsed.syncTier) {
+      pickedSource = 'NetEase KRC';
+    } else if (lrcHasEnhanced) {
+      pickedSource = 'LRCLIB ELRC';
+    } else {
+      pickedSource = 'NetEase ELRC';
+    }
   } else if (lrcRecord?.syncedLyrics && parsed.syncTier === 'line') {
     pickedSource = 'LRCLIB';
+  } else if (lrcRecord?.lyricsfile && parsed.syncTier === 'line') {
+    pickedSource = 'LRCLIB Lyricsfile';
   } else if (neteaseLyrics.lrc && parsed.syncTier === 'line') {
     pickedSource = 'NetEase LRC';
   } else if (parsed.lines.length >= 2) {

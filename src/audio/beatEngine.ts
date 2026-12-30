@@ -128,13 +128,32 @@ export class BeatEngine {
     }
   }
 
+  private makeLogBinRanges(len: number, bands: number): [number, number][] {
+    const ranges: [number, number][] = [];
+    const minBin = 1;
+    const maxBin = Math.max(minBin + bands, Math.floor(len * 0.85));
+    for (let i = 0; i < bands; i++) {
+      const t0 = i / bands;
+      const t1 = (i + 1) / bands;
+      const b0 = Math.min(len - 1, Math.floor(minBin * Math.pow(maxBin / minBin, t0)));
+      const b1 = Math.min(len, Math.max(b0 + 1, Math.floor(minBin * Math.pow(maxBin / minBin, t1))));
+      ranges.push([b0, b1]);
+    }
+    return ranges;
+  }
+
+  private cachedBinLen = 0;
+  private cachedBinRanges: [number, number][] = [];
+
   public sample(
     nowSec: number,
     dtSec: number,
     bpm: number,
     isPlaying: boolean,
     songEnergy: number,
-    reactiveStrength: number
+    reactiveStrength: number,
+    songTimeSec?: number,
+    vocalEnergy = 0
   ): AudioMetrics {
     let rawBass = 0;
     let rawMid = 0;
@@ -149,6 +168,11 @@ export class BeatEngine {
     if (useFft && this.analyser && this.freqData) {
       this.analyser.getByteFrequencyData(this.freqData);
       const len = this.freqData.length;
+      if (len !== this.cachedBinLen) {
+        this.cachedBinLen = len;
+        this.cachedBinRanges = this.makeLogBinRanges(len, 24);
+      }
+
       const bassEnd = Math.max(4, Math.floor(len * 0.1));
       const midEnd = Math.max(12, Math.floor(len * 0.42));
 
@@ -164,60 +188,101 @@ export class BeatEngine {
       for (let i = midEnd; i < len; i++) tSum += this.freqData[i];
       rawTreble = tSum / ((len - midEnd) * 255);
 
-      // Update spectrum bars
-      const step = Math.max(1, Math.floor(len / 24));
+      // Logarithmic 24-band musical EQ mapping with fast attack / smooth release
+      const attack = Math.min(1, dtSec * 22);
+      const release = Math.min(1, dtSec * 9);
       for (let b = 0; b < 24; b++) {
-        const v = this.freqData[Math.min(len - 1, b * step)] / 255;
-        this.spectrumBuf[b] = this.spectrumBuf[b] * 0.65 + v * 0.35;
+        const [start, end] = this.cachedBinRanges[b];
+        let peak = 0;
+        let sum = 0;
+        for (let k = start; k < end; k++) {
+          const val = this.freqData[k] / 255;
+          sum += val;
+          if (val > peak) peak = val;
+        }
+        const avg = sum / Math.max(1, end - start);
+        // Subtle perceptual tilt so upper-mids/vocals read clearly beside bass
+        const tilt = 0.85 + (b / 23) * 0.55;
+        const target = Math.min(1, (avg * 0.55 + peak * 0.45) * tilt * reactiveStrength);
+        const prev = this.spectrumBuf[b];
+        this.spectrumBuf[b] = prev + (target - prev) * (target > prev ? attack : release);
       }
 
       const bassJump = rawBass - this.prevBass;
-      if (rawBass > 0.36 && bassJump > 0.08 && nowSec - this.lastBeatTime > 0.24) {
+      if (rawBass > 0.3 && bassJump > 0.065 && nowSec - this.lastBeatTime > 0.22) {
         this.lastBeatTime = nowSec;
-        this.beatPulse = Math.min(1, 0.72 + bassJump * 2.2);
+        this.beatPulse = Math.min(1, 0.72 + bassJump * 2.4);
         isBeatHit = true;
       }
       this.prevBass = rawBass;
     }
 
-    // Blend in subtle procedural BPM pulse if audio signal is silent or in pulse mode
+    // If audio element/mic is silent or unavailable (e.g. Live Bridge without mic),
+    // phase-lock the EQ directly to the track's actual playback clock, BPM & vocal intensity.
     const fftTotal = rawBass + rawMid + rawTreble;
-    if (!useFft || fftTotal < 0.05) {
-      const safeBpm = Math.max(60, Math.min(175, bpm));
+    if (!useFft || fftTotal < 0.04) {
+      const safeBpm = Math.max(60, Math.min(180, bpm));
       const beatPeriod = 60 / safeBpm;
-      const phase = ((nowSec % beatPeriod) + beatPeriod) % beatPeriod;
+      const clock = typeof songTimeSec === 'number' && Number.isFinite(songTimeSec) ? songTimeSec : nowSec;
+      const playingScale = isPlaying ? 1 : 0;
+
+      const phase = ((clock % beatPeriod) + beatPeriod) % beatPeriod;
       const normPhase = phase / beatPeriod;
-      const playingScale = isPlaying ? 1 : 0.32;
+      const barPeriod = beatPeriod * 4;
+      const barPhase = (((clock % barPeriod) + barPeriod) % barPeriod) / barPeriod;
 
-      const kick = Math.exp(-normPhase * 7.5) * (0.55 + songEnergy * 0.45) * playingScale;
-      const snarePhase = (((nowSec + beatPeriod * 0.5) % (beatPeriod * 2)) + beatPeriod * 2) % (beatPeriod * 2);
-      const snare = Math.exp(-(snarePhase / (beatPeriod * 2)) * 12) * 0.55 * playingScale;
-      const hihat = Math.abs(Math.sin(nowSec * (Math.PI * 2 / (beatPeriod * 0.5)))) * 0.38 * playingScale;
+      // Punchy kick on beats, snare accent on 2 & 4, shimmering hi-hat 8ths
+      const kick = Math.exp(-normPhase * 7.2) * (0.58 + songEnergy * 0.42) * playingScale;
+      const beatIndex = Math.floor(barPhase * 4);
+      const isBackbeat = beatIndex === 1 || beatIndex === 3;
+      const snare = isBackbeat ? Math.exp(-normPhase * 10.5) * 0.72 * playingScale : 0;
+      const hatPhase = ((clock % (beatPeriod * 0.5)) + beatPeriod * 0.5) % (beatPeriod * 0.5);
+      const hihat = Math.exp(-(hatPhase / (beatPeriod * 0.5)) * 8.5) * 0.42 * playingScale;
+      const vox = Math.max(0, Math.min(1, vocalEnergy)) * playingScale;
 
-      rawBass = kick * 0.88 + 0.08;
-      rawMid = snare * 0.6 + (Math.sin(nowSec * 1.9) * 0.12 + 0.24) * playingScale;
-      rawTreble = hihat * 0.7 + 0.1;
+      rawBass = kick * 0.9;
+      rawMid = Math.max(snare * 0.68, vox * 0.82);
+      rawTreble = hihat * 0.72 + vox * 0.25;
 
-      if (isPlaying && nowSec - this.lastBeatTime >= beatPeriod * 0.94) {
-        this.lastBeatTime = nowSec;
-        this.beatPulse = Math.min(1, 0.65 + songEnergy * 0.35);
+      const beatNum = Math.floor(clock / beatPeriod);
+      if (isPlaying && beatNum !== Math.floor(this.lastBeatTime)) {
+        this.lastBeatTime = beatNum;
+        this.beatPulse = Math.min(1, 0.62 + songEnergy * 0.38);
         isBeatHit = true;
+      } else if (!isPlaying) {
+        this.lastBeatTime = beatNum;
       }
 
+      const attack = Math.min(1, dtSec * 20);
+      const release = Math.min(1, dtSec * 8.5);
       for (let b = 0; b < 24; b++) {
+        // Symmetrical center-weighted musical contour: bass low/center, vocals mid, hats outer
         const f = b / 23;
-        const wave =
-          Math.sin(nowSec * (2.5 + b * 0.18) + b * 0.65) * 0.22 +
-          kick * (1 - f * 0.75) * 0.7 +
-          snare * (1 - Math.abs(f - 0.5) * 1.6) * 0.4;
-        this.spectrumBuf[b] = Math.max(0.06, Math.min(1, wave * playingScale + 0.12));
+        const distCenter = Math.abs(f - 0.5) * 2; // 0 at center, 1 at edges
+        const lowBand = kick * Math.exp(-distCenter * distCenter * 4.2);
+        const vocalBand =
+          vox *
+          Math.exp(-Math.pow((distCenter - 0.28) * 3.1, 2)) *
+          (0.62 + 0.38 * Math.sin(clock * 11.5 + b * 0.95));
+        const snareBand = snare * Math.exp(-Math.pow((distCenter - 0.45) * 3.4, 2));
+        const hatBand = hihat * Math.pow(distCenter, 1.35) * (0.55 + 0.45 * Math.cos(clock * 16 + b * 1.4));
+        const shimmer = isPlaying
+          ? (Math.sin(clock * (4.2 + b * 0.31) + b * 0.75) * 0.5 + 0.5) * 0.14 * (0.5 + songEnergy * 0.5)
+          : 0;
+
+        const target = Math.max(
+          0,
+          Math.min(1, (lowBand * 0.85 + vocalBand * 0.78 + snareBand * 0.58 + hatBand * 0.52 + shimmer) * reactiveStrength)
+        );
+        const prev = this.spectrumBuf[b];
+        this.spectrumBuf[b] = prev + (target - prev) * (target > prev ? attack : release);
       }
     }
 
     const decay = Math.exp(-dtSec * 6.8);
     this.beatPulse *= decay;
 
-    const lerpRate = Math.min(1, dtSec * 10);
+    const lerpRate = Math.min(1, dtSec * 12);
     this.smoothBass += (rawBass * reactiveStrength - this.smoothBass) * lerpRate;
     this.smoothMid += (rawMid * reactiveStrength - this.smoothMid) * lerpRate;
     this.smoothTreble += (rawTreble * reactiveStrength - this.smoothTreble) * lerpRate;
@@ -225,7 +290,7 @@ export class BeatEngine {
     const clampedBass = Math.min(1.25, Math.max(0, this.smoothBass));
     const clampedMid = Math.min(1.25, Math.max(0, this.smoothMid));
     const clampedTreble = Math.min(1.25, Math.max(0, this.smoothTreble));
-    const overall = Math.min(1, (clampedBass * 0.5 + clampedMid * 0.32 + clampedTreble * 0.18));
+    const overall = Math.min(1, clampedBass * 0.5 + clampedMid * 0.32 + clampedTreble * 0.18);
 
     return {
       bass: clampedBass,

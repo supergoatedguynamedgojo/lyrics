@@ -354,6 +354,13 @@ export function spawnFrontierParticles(
   }
 }
 
+let cachedBgKey = '';
+let cachedBaseGrad: CanvasGradient | null = null;
+let cachedScrimGrad: CanvasGradient | null = null;
+let cachedVigGrad: CanvasGradient | null = null;
+let cachedGrainPattern: CanvasPattern | null = null;
+let cachedGrainCtx: CanvasRenderingContext2D | null = null;
+
 export function drawBackgroundAtmosphere(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -373,12 +380,43 @@ export function drawBackgroundAtmosphere(
   const sprites = getSprites();
   const pulse = audio.beat * 0.32 + audio.bass * 0.24;
 
-  // 1. Minimal Obsidian-Black & Deep Midnight-Blue Base
-  const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
-  baseGrad.addColorStop(0, '#010308');
-  baseGrad.addColorStop(0.5, '#040A17');
-  baseGrad.addColorStop(1, '#071226');
-  ctx.fillStyle = baseGrad;
+  const bgKey = `${w}x${h}`;
+  if (bgKey !== cachedBgKey || !cachedBaseGrad || !cachedScrimGrad || !cachedVigGrad) {
+    cachedBgKey = bgKey;
+    const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
+    baseGrad.addColorStop(0, '#010308');
+    baseGrad.addColorStop(0.5, '#040A17');
+    baseGrad.addColorStop(1, '#071226');
+    cachedBaseGrad = baseGrad;
+
+    const scrim = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.46,
+      Math.min(w, h) * 0.08,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.85
+    );
+    scrim.addColorStop(0, 'rgba(3, 6, 16, 0.44)');
+    scrim.addColorStop(0.6, 'rgba(2, 5, 13, 0.72)');
+    scrim.addColorStop(1, 'rgba(1, 2, 6, 0.92)');
+    cachedScrimGrad = scrim;
+
+    const vig = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.5,
+      Math.min(w, h) * 0.28,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.84
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(1,2,6,0.65)');
+    cachedVigGrad = vig;
+  }
+
+  // 1. Minimal Obsidian-Black & Deep Midnight-Blue Base (cached gradient)
+  ctx.fillStyle = cachedBaseGrad;
   ctx.fillRect(0, 0, w, h);
 
   // 2. Breathing Blurred Album Art Live Backdrop (subtle optical depth + beat swell)
@@ -394,19 +432,8 @@ export function drawBackgroundAtmosphere(
     ctx.drawImage(blurredCover, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
     ctx.restore();
 
-    // Scrim preserves deep black/midnight-blue mood & razor-sharp white typography contrast
-    const scrim = ctx.createRadialGradient(
-      w * 0.5,
-      h * 0.46,
-      Math.min(w, h) * 0.08,
-      w * 0.5,
-      h * 0.5,
-      Math.max(w, h) * 0.85
-    );
-    scrim.addColorStop(0, 'rgba(3, 6, 16, 0.44)');
-    scrim.addColorStop(0.6, 'rgba(2, 5, 13, 0.72)');
-    scrim.addColorStop(1, 'rgba(1, 2, 6, 0.92)');
-    ctx.fillStyle = scrim;
+    // Cached scrim preserves deep black/midnight-blue mood & razor-sharp white typography contrast
+    ctx.fillStyle = cachedScrimGrad;
     ctx.fillRect(0, 0, w, h);
   }
 
@@ -642,18 +669,8 @@ export function drawBackgroundAtmosphere(
     ctx.restore();
   }
 
-  // 6. Subtle Cinema Vignette
-  const vig = ctx.createRadialGradient(
-    w * 0.5,
-    h * 0.5,
-    Math.min(w, h) * 0.28,
-    w * 0.5,
-    h * 0.5,
-    Math.max(w, h) * 0.84
-  );
-  vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, 'rgba(1,2,6,0.65)');
-  ctx.fillStyle = vig;
+  // 6. Subtle Cinema Vignette (cached)
+  ctx.fillStyle = cachedVigGrad;
   ctx.fillRect(0, 0, w, h);
 }
 
@@ -663,15 +680,18 @@ export function drawFilmGrain(
   h: number,
   nowSec: number
 ): void {
-  const sprites = getSprites();
-  const pat = ctx.createPattern(sprites.grainPattern, 'repeat');
-  if (!pat) return;
+  if (!cachedGrainPattern || cachedGrainCtx !== ctx) {
+    const sprites = getSprites();
+    cachedGrainPattern = ctx.createPattern(sprites.grainPattern, 'repeat');
+    cachedGrainCtx = ctx;
+  }
+  if (!cachedGrainPattern) return;
   ctx.save();
-  ctx.globalAlpha = 0.22;
+  ctx.globalAlpha = 0.2;
   const ox = Math.floor((nowSec * 52) % 128);
   const oy = Math.floor((nowSec * 38) % 128);
   ctx.translate(-ox, -oy);
-  ctx.fillStyle = pat;
+  ctx.fillStyle = cachedGrainPattern;
   ctx.fillRect(ox, oy, w + 128, h + 128);
   ctx.restore();
 }
@@ -691,11 +711,17 @@ export function updateAndDrawParticles(
   const wind = Math.sin(nowSec * 0.9) * 22;
   const beatSurge = 1 + audio.beat * 0.72;
 
+  let curBlend: GlobalCompositeOperation = 'source-over';
+  ctx.save();
+  ctx.lineCap = 'round';
+
   for (let i = particles.length - 1; i >= 0; i--) {
     const p = particles[i];
     p.life += dt;
     if (p.life >= p.maxLife || p.y < -80 || p.y > h + 80 || p.x < -80 || p.x > w + 80) {
-      particles.splice(i, 1);
+      // O(1) swap-and-pop removal
+      particles[i] = particles[particles.length - 1];
+      particles.pop();
       continue;
     }
 
@@ -717,9 +743,9 @@ export function updateAndDrawParticles(
       p.vx += Math.sin(nowSec * 3.1 + p.seed) * 26 * dt;
       p.vy -= 14 * dt;
     } else if (p.kind === 'spark') {
-      p.vx *= Math.pow(0.28, dt);
-      p.vy *= Math.pow(0.32, dt);
-      p.vy += 42 * dt;
+      const drag = Math.pow(0.28, dt);
+      p.vx *= drag;
+      p.vy = p.vy * Math.pow(0.32, dt) + 42 * dt;
     } else {
       p.vx += wind * 0.22 * dt;
     }
@@ -727,42 +753,37 @@ export function updateAndDrawParticles(
     p.x += p.vx * dt;
     p.y += p.vy * dt;
 
-    ctx.save();
+    const wantBlend: GlobalCompositeOperation =
+      p.kind === 'smoke' || p.kind === 'bubble' ? 'source-over' : 'lighter';
+    if (wantBlend !== curBlend) {
+      curBlend = wantBlend;
+      ctx.globalCompositeOperation = wantBlend;
+    }
+    ctx.globalAlpha = fade * p.alpha;
+
     if (p.kind === 'smoke') {
-      ctx.globalAlpha = fade * p.alpha;
       const d = p.size * 2;
       ctx.drawImage(sprites.smoke, p.x - p.size, p.y - p.size, d, d);
     } else if (p.kind === 'flame') {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = fade * p.alpha;
       const r = p.size * (1 - t * 0.46) * (0.9 + audio.beat * 0.2);
       ctx.drawImage(sprites.flameCore, p.x - r, p.y - r * 1.4, r * 2, r * 2.75);
     } else if (p.kind === 'ember' || p.kind === 'spark') {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = fade * p.alpha;
       ctx.strokeStyle = `hsla(${p.hue}, 100%, ${t < 0.28 ? 88 : 62}%, 0.92)`;
       ctx.lineWidth = Math.max(0.8, p.size * 0.78);
-      ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(p.x, p.y);
       ctx.lineTo(p.x - p.vx * 0.026 * beatSurge, p.y - p.vy * 0.026 * beatSurge);
       ctx.stroke();
     } else if (p.kind === 'bubble') {
-      ctx.globalAlpha = fade * p.alpha;
       ctx.strokeStyle = 'rgba(224, 242, 254, 0.72)';
       ctx.lineWidth = 0.85;
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
       ctx.stroke();
     } else if (p.kind === 'droplet') {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = fade * p.alpha;
       const d = p.size * 2.8;
       ctx.drawImage(sprites.dustCyan, p.x - d * 0.5, p.y - d * 0.5, d, d);
     } else if (p.kind === 'starburst') {
-      // Pinpoint delicate diamond glint (never a giant cross obscuring letters)
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = fade * p.alpha;
       const s = p.size * (1.2 + audio.beat * 0.35);
       const glowD = s * 3.2;
       ctx.drawImage(sprites.dustWhite, p.x - glowD * 0.5, p.y - glowD * 0.5, glowD, glowD);
@@ -779,8 +800,6 @@ export function updateAndDrawParticles(
       ctx.closePath();
       ctx.fill();
     } else {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = fade * p.alpha;
       const sp =
         mode === 'tide'
           ? sprites.dustCyan
@@ -790,8 +809,8 @@ export function updateAndDrawParticles(
       const d = p.size * 3.2;
       ctx.drawImage(sp, p.x - d * 0.5, p.y - d * 0.5, d, d);
     }
-    ctx.restore();
   }
+  ctx.restore();
 
   // Sparse ambient rising motes / cinders anchored to the bottom horizon
   const ambientTarget = mode === 'inferno' ? 32 : 22;
@@ -813,8 +832,13 @@ export function updateAndDrawParticles(
 }
 
 /**
- * Minimal luminous audio filament wave — replaces floating mid-air bars/dots.
+ * Minimal luminous audio filament wave — music-synced with smooth quadratic peaks,
+ * subtle stereo mirror shimmer, and zero idle jitter when paused.
  */
+let cachedWaveKey = '';
+let cachedWaveGrad: CanvasGradient | null = null;
+const waveYs = new Float32Array(24);
+
 export function drawHorizonWave(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -823,35 +847,70 @@ export function drawHorizonWave(
   coverTheme: CoverTheme
 ): void {
   const bars = audio.spectrum;
-  const span = Math.min(w * 0.42, 420);
+  const n = Math.min(24, bars.length);
+  if (n < 2) return;
+
+  const span = Math.min(w * 0.44, 440);
   const startX = (w - span) * 0.5;
   const baseY = h - 102;
+  const stepX = span / (n - 1);
+  const maxAmp = 24 + audio.beat * 8;
+
+  const waveKey = `${w}x${h}|${coverTheme.hex}`;
+  if (waveKey !== cachedWaveKey || !cachedWaveGrad) {
+    cachedWaveKey = waveKey;
+    const grad = ctx.createLinearGradient(startX, baseY, startX + span, baseY);
+    grad.addColorStop(0, 'rgba(255,255,255,0)');
+    grad.addColorStop(0.22, coverTheme.glowRgba(0.46));
+    grad.addColorStop(0.5, 'rgba(248, 250, 252, 0.85)');
+    grad.addColorStop(0.78, coverTheme.glowRgba(0.46));
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    cachedWaveGrad = grad;
+  }
+
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1);
+    const envelope = Math.sin(t * Math.PI);
+    waveYs[i] = bars[i] * maxAmp * (0.2 + 0.8 * envelope);
+  }
+
+  const traceSmooth = (sign: number) => {
+    ctx.beginPath();
+    ctx.moveTo(startX, baseY - waveYs[0] * sign);
+    for (let i = 1; i < n - 1; i++) {
+      const x = startX + i * stepX;
+      const y = baseY - waveYs[i] * sign;
+      const nx = x + stepX;
+      const ny = baseY - waveYs[i + 1] * sign;
+      ctx.quadraticCurveTo(x, y, (x + nx) * 0.5, (y + ny) * 0.5);
+    }
+    ctx.lineTo(startX + span, baseY - waveYs[n - 1] * sign);
+  };
 
   ctx.save();
-  const grad = ctx.createLinearGradient(startX, baseY, startX + span, baseY);
-  grad.addColorStop(0, 'rgba(255,255,255,0)');
-  grad.addColorStop(0.25, coverTheme.glowRgba(0.38));
-  grad.addColorStop(0.5, 'rgba(248, 250, 252, 0.55)');
-  grad.addColorStop(0.75, coverTheme.glowRgba(0.38));
-  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
 
-  ctx.strokeStyle = grad;
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  for (let i = 0; i < bars.length; i++) {
-    const t = i / Math.max(1, bars.length - 1);
-    const x = startX + t * span;
-    const envelope = Math.sin(t * Math.PI);
-    const amp = bars[i] * 14 * envelope;
-    const y = baseY - amp;
-    if (i === 0) ctx.moveTo(x, y);
-    else {
-      const prevT = (i - 1) / Math.max(1, bars.length - 1);
-      const prevX = startX + prevT * span;
-      const mx = (prevX + x) * 0.5;
-      ctx.quadraticCurveTo(prevX, y, mx, y);
-    }
-  }
+  // Soft wide luminous glow filament (upper wave)
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.24 + audio.energy * 0.22;
+  ctx.strokeStyle = cachedWaveGrad;
+  ctx.lineWidth = 5;
+  traceSmooth(1);
   ctx.stroke();
+
+  // Whisper-soft mirrored stereo lower filament
+  ctx.globalAlpha = 0.22 + audio.energy * 0.14;
+  ctx.lineWidth = 1.1;
+  traceSmooth(-0.42);
+  ctx.stroke();
+
+  // Razor-sharp main luminous filament
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 0.86;
+  ctx.lineWidth = 1.5;
+  traceSmooth(1);
+  ctx.stroke();
+
   ctx.restore();
 }

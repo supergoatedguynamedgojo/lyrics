@@ -11,6 +11,8 @@ export interface RawLyricsPayload {
   previewUrl?: string;
   source?: string;
   yrc?: string | null;
+  klyric?: string | null;
+  lyricsfile?: string | null;
   enhancedLrc?: string | null;
   lrc?: string | null;
   plain?: string | null;
@@ -30,6 +32,8 @@ export function buildTrackFromRawLyrics(raw: RawLyricsPayload): SongTrack | null
   const parsed = parseBestLyrics(
     {
       yrc: raw.yrc ?? null,
+      klyric: raw.klyric ?? null,
+      lyricsfile: raw.lyricsfile ?? null,
       enhancedLrc: raw.enhancedLrc ?? null,
       lrc: raw.lrc ?? null,
       plain: raw.plain ?? null,
@@ -42,15 +46,32 @@ export function buildTrackFromRawLyrics(raw: RawLyricsPayload): SongTrack | null
   const { lines, highlights } = analyzeSongStructure(parsed.lines, parsed.durationMs);
   const mood = classifyLyricMood(lines, title, artist);
 
-  const source =
-    raw.source?.trim() ||
-    (raw.yrc && (parsed.syncTier === 'syllable' || parsed.syncTier === 'word')
-      ? 'NetEase YRC'
-      : raw.enhancedLrc && (parsed.syncTier === 'syllable' || parsed.syncTier === 'word')
-        ? 'LRCLIB ELRC'
-        : raw.lrc && parsed.syncTier === 'line'
-          ? 'LRCLIB'
-          : 'Plain Lyrics');
+  let source = raw.source?.trim() || '';
+  if (!source) {
+    if (parsed.syncTier === 'syllable' || parsed.syncTier === 'word') {
+      if (raw.yrc && parseBestLyrics({ yrc: raw.yrc }, durationMs).syncTier === parsed.syncTier) {
+        source = 'NetEase YRC';
+      } else if (
+        raw.lyricsfile &&
+        parseBestLyrics({ lyricsfile: raw.lyricsfile }, durationMs).syncTier === parsed.syncTier
+      ) {
+        source = 'LRCLIB Lyricsfile';
+      } else if (
+        raw.klyric &&
+        parseBestLyrics({ klyric: raw.klyric }, durationMs).syncTier === parsed.syncTier
+      ) {
+        source = 'NetEase KRC';
+      } else if (raw.enhancedLrc) {
+        source = 'LRCLIB ELRC';
+      } else {
+        source = 'NetEase YRC';
+      }
+    } else if (parsed.syncTier === 'line') {
+      source = raw.lyricsfile && !raw.lrc ? 'LRCLIB Lyricsfile' : raw.lrc ? 'LRCLIB' : 'LRCLIB Lyricsfile';
+    } else {
+      source = 'Plain Lyrics';
+    }
+  }
 
   return {
     id: `rust-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,

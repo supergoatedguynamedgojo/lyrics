@@ -13,10 +13,21 @@ import {
   computeSquareWordLayout,
   computeWordLensFocus,
   matchWordGlyph,
+  type ConstellationWordNode,
   type LensFocusState,
   type PosterWordBox,
   type WordGlyphKind,
 } from '../utils/posterLayout';
+import {
+  computeConstellationEnvelope,
+  computeLineState,
+  computeStarReveal,
+  computeSyllableState,
+  computeWordState,
+  easeInOutCubic,
+  getSyncDisplayMode,
+  type SyncDisplayMode,
+} from '../utils/syncDisplay';
 import type { AudioMetrics, BeatEngine } from '../audio/beatEngine';
 import type { Meteor, Particle, Ripple, StarNode } from './particleTypes';
 import {
@@ -181,26 +192,56 @@ function drawStarFlare(
   y: number,
   radius: number,
   color: string,
-  active: boolean
+  active: boolean,
+  nowSec = 0,
+  beat = 0
 ): void {
   ctx.save();
   ctx.translate(x, y);
+  const punch = active ? 1 + beat * 0.24 + Math.sin(nowSec * 5.2) * 0.06 : 1;
+  ctx.scale(punch, punch);
   ctx.globalCompositeOperation = 'lighter';
 
-  // Soft pinpoint glow
-  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, radius * (active ? 2.4 : 1.7));
+  // Richer radiant halo bloom
+  const haloR = radius * (active ? 3.5 : 1.95);
+  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, haloR);
   g.addColorStop(0, '#FFFFFF');
-  g.addColorStop(0.35, color);
+  g.addColorStop(0.24, active ? '#FFFFFF' : color);
+  g.addColorStop(0.52, color);
   g.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = g;
+  ctx.globalAlpha = active ? 0.92 : 0.68;
   ctx.beginPath();
-  ctx.arc(0, 0, radius * (active ? 2.4 : 1.7), 0, Math.PI * 2);
+  ctx.arc(0, 0, haloR, 0, Math.PI * 2);
   ctx.fill();
 
+  // Secondary rotated diagonal sparkle on active stars for high impact
+  if (active) {
+    ctx.save();
+    ctx.rotate(Math.PI / 4 + nowSec * 0.22);
+    const dr = radius * 1.45;
+    const di = dr * 0.14;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.65;
+    ctx.beginPath();
+    ctx.moveTo(0, -dr);
+    ctx.lineTo(di, -di);
+    ctx.lineTo(dr, 0);
+    ctx.lineTo(di, di);
+    ctx.lineTo(0, dr);
+    ctx.lineTo(-di, di);
+    ctx.lineTo(-dr, 0);
+    ctx.lineTo(-di, -di);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
   // Sharp 4-point astronomical glint
-  const r = radius * (active ? 1.5 : 1.1);
-  const inner = r * 0.16;
+  const r = radius * (active ? 1.85 : 1.12);
+  const inner = r * 0.15;
   ctx.fillStyle = '#FFFFFF';
+  ctx.globalAlpha = 1;
   ctx.beginPath();
   ctx.moveTo(0, -r);
   ctx.lineTo(inner, -inner);
@@ -213,15 +254,29 @@ function drawStarFlare(
   ctx.closePath();
   ctx.fill();
 
-  // Single razor-thin reticle circle ONLY on the currently active constellation word node
+  // Rotating hairline astronomical reticle + 4 compass ticks on the active constellation star
   if (active) {
     ctx.globalCompositeOperation = 'source-over';
+    ctx.save();
+    ctx.rotate(nowSec * 0.65);
+    const rr = radius * 2.85;
     ctx.strokeStyle = color;
-    ctx.globalAlpha = 0.72;
+    ctx.globalAlpha = 0.78;
     ctx.lineWidth = 1.25;
+    ctx.setLineDash([rr * 0.42, rr * 0.22]);
     ctx.beginPath();
-    ctx.arc(0, 0, radius * 2.75, 0, Math.PI * 2);
+    ctx.arc(0, 0, rr, 0, Math.PI * 2);
     ctx.stroke();
+    ctx.setLineDash([]);
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * (rr + 2), Math.sin(a) * (rr + 2));
+      ctx.lineTo(Math.cos(a) * (rr + 6.5), Math.sin(a) * (rr + 6.5));
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   ctx.restore();
@@ -253,6 +308,62 @@ export class LyricWallpaperEngine {
   private focusX = 640;
   private focusY = 360;
   private focusInitialized = false;
+
+  // Performance caches: eliminate per-frame full-canvas ctx.filter blurs & repeated measureText
+  private cachedLensVeilKey = '';
+  private cachedTopVeil: CanvasGradient | null = null;
+  private cachedBotVeil: CanvasGradient | null = null;
+
+  private cachedSquareKey = '';
+  private cachedSquareLayout: ReturnType<typeof computeSquareWordLayout> | null = null;
+
+  private cachedConstellationKey = '';
+  private cachedConstellationNodes: ConstellationWordNode[] = [];
+
+  private lensWordSpriteCache = new Map<
+    string,
+    { canvas: HTMLCanvasElement; drawX: number; drawY: number; drawW: number; drawH: number }
+  >();
+  private auraLineSpriteCache = new Map<
+    string,
+    { canvas: HTMLCanvasElement; padX: number; padY: number; drawW: number; drawH: number }
+  >();
+  private auraActiveCache = new Map<
+    string,
+    {
+      renderFont: number;
+      spaceW: number;
+      rawLineW: number;
+      fitScale: number;
+      words: { width: number; syllWidths: number[] }[];
+    }
+  >();
+
+  // Constellation cross-fade & supernova impact state
+  private constellationLineKey = '';
+  private constellationEnteredAt = 0;
+  private constellationLastWordIdx = -1;
+  private constellationLastSyllKey = '';
+  private lastRenderedLine: LyricLine | null = null;
+  private lastRenderedTrackId = '';
+  private constellationPulses: {
+    x: number;
+    y: number;
+    radius: number;
+    maxRadius: number;
+    life: number;
+    maxLife: number;
+    color: string;
+    lineWidth: number;
+  }[] = [];
+  private outgoingConstellation: {
+    line: LyricLine;
+    nodes: ConstellationWordNode[];
+    exitedAt: number;
+    color: string;
+    lastWordIdx: number;
+    syncMode: SyncDisplayMode;
+  } | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -348,6 +459,8 @@ export class LyricWallpaperEngine {
     ctx: CanvasRenderingContext2D,
     mode: VisualMode,
     box: PosterWordBox,
+    line: LyricLine,
+    syncMode: SyncDisplayMode,
     family: string,
     adjustedMs: number,
     nowSec: number,
@@ -361,21 +474,20 @@ export class LyricWallpaperEngine {
     let frontierY = box.y;
     let active = false;
 
-    const wordProgress =
-      adjustedMs >= box.word.endMs
-        ? 1
-        : adjustedMs <= box.word.startMs
-          ? 0
-          : (adjustedMs - box.word.startMs) / Math.max(40, box.word.endMs - box.word.startMs);
+    const wordState = computeWordState(box.word, adjustedMs);
+    const lineState = computeLineState(line, adjustedMs);
 
-    const isWordActive = wordProgress > 0 && wordProgress < 1;
-    const isWordSung = wordProgress >= 1;
+    const isWordActive = syncMode === 'line' ? !isIntro && lineState.state === 'active' : wordState.state === 'active';
+    const isWordSung = syncMode === 'line' ? !isIntro && lineState.state === 'past' : wordState.state === 'past';
+    const wordProgress = syncMode === 'line' ? lineState.progress : wordState.progress;
 
     // Subtle rotation + live micro-tilt wobble & Z-depth focus lift (respecting reduced motion)
     const wobble = this.reducedMotion ? 0 : Math.sin(nowSec * 1.15 + box.wordIndex * 1.65) * 0.006;
     const floatY = this.reducedMotion ? 0 : Math.cos(nowSec * 1.35 + box.wordIndex * 2.05) * 1.6 * box.depth;
     const lensLiftScale = isLensMode && focusState ? 0.96 + focusState.zLift * 0.09 : 1.0;
-    const pop = isWordActive ? 1 + Math.sin(wordProgress * Math.PI) * 0.045 : 1;
+    const pop = isWordActive
+      ? 1 + (syncMode === 'line' ? beat * 0.025 : Math.sin(wordProgress * Math.PI) * 0.048)
+      : 1;
     const totalScale = pop * lensLiftScale;
 
     ctx.save();
@@ -388,7 +500,7 @@ export class LyricWallpaperEngine {
     ctx.textAlign = 'left';
 
     // Subtle chromatic aberration fringe ONLY on strongly blurred upcoming words in Lens mode
-    if (isLensMode && !isIntro && focusState?.state === 'upcoming' && focusState.blurPx >= 2.0) {
+    if (isLensMode && !isIntro && syncMode !== 'line' && focusState?.state === 'upcoming' && focusState.blurPx >= 2.0) {
       const caOffset = Math.min(2.2, focusState.blurPx * 0.28);
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
@@ -418,9 +530,9 @@ export class LyricWallpaperEngine {
       const bh = box.fontSize * 0.94 + padTop + padBot;
 
       ctx.save();
-      if (!isIntro && focusState?.state === 'active') {
-        ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.55)`;
-        ctx.shadowBlur = 22;
+      if (!isIntro && (isWordActive || focusState?.state === 'active')) {
+        ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.58)`;
+        ctx.shadowBlur = 24;
       }
       ctx.fillStyle =
         !isIntro && (isWordActive || isWordSung)
@@ -430,14 +542,53 @@ export class LyricWallpaperEngine {
       ctx.fill();
       ctx.restore();
 
-      // Crisp dark-obsidian cutout text inside the solid accent badge
-      ctx.fillStyle = '#050814';
-      ctx.fillText(box.text, box.x, box.y);
+      if (!isIntro && syncMode === 'syllable' && box.syllableBoxes.length > 0) {
+        // Syllable-level highlight directly inside the solid tilted Lens badge word
+        for (const s of box.syllableBoxes) {
+          const sState = computeSyllableState(s, adjustedMs);
+          const topY = box.y - box.fontSize * 1.05;
+          const clipH = box.fontSize * 1.38;
 
-      if (!isIntro && isWordActive) {
-        frontierX = box.x + box.width * wordProgress;
-        frontierY = box.y;
-        active = true;
+          if (sState.state === 'active') {
+            ctx.save();
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+            drawRoundedRect(
+              ctx,
+              s.x - 3,
+              box.y - box.fontSize * 0.84,
+              s.width + 6,
+              box.fontSize * 0.96,
+              Math.max(4, box.fontSize * 0.08)
+            );
+            ctx.fill();
+            ctx.fillStyle = '#050814';
+            ctx.fillRect(s.x, box.y + box.fontSize * 0.06, s.width, Math.max(2.5, box.fontSize * 0.055));
+            ctx.restore();
+
+            frontierX = s.x + s.width * sState.progress;
+            frontierY = box.y;
+            active = true;
+          }
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(s.x - 1, topY, s.width + 2, clipH);
+          ctx.clip();
+          const liftY = sState.state === 'active' && !this.reducedMotion ? -sState.pulse * 2.2 : 0;
+          ctx.fillStyle =
+            sState.state === 'upcoming' ? 'rgba(5, 8, 20, 0.42)' : '#050814';
+          ctx.fillText(box.text, box.x, box.y + liftY);
+          ctx.restore();
+        }
+      } else {
+        // Word or Line sync: crisp dark-obsidian cutout across the entire badge
+        ctx.fillStyle = '#050814';
+        ctx.fillText(box.text, box.x, box.y);
+        if (!isIntro && isWordActive && syncMode === 'word') {
+          frontierX = box.x + box.width * wordProgress;
+          frontierY = box.y;
+          active = true;
+        }
       }
 
       this.clearLetterSpacing(ctx);
@@ -454,7 +605,8 @@ export class LyricWallpaperEngine {
     const stepY = isLensMode ? 0.9 * depthScale : 1.05 * depthScale;
 
     // Soft floating drop shadow beneath the extrusion block (skipped on heavily blurred bokeh words for clean optics & 60fps)
-    const isHeavilyBlurred = isLensMode && !isIntro && focusState !== null && focusState.blurPx >= 2.0;
+    const isHeavilyBlurred =
+      isLensMode && !isIntro && syncMode !== 'line' && focusState !== null && focusState.blurPx >= 2.0;
     if (!isHeavilyBlurred) {
       ctx.save();
       ctx.shadowColor = isLensMode && (isWordActive || isIntro)
@@ -481,95 +633,192 @@ export class LyricWallpaperEngine {
     }
     ctx.restore();
 
-    // Pass A: Base unsung face (Lens uses soft glowing accent hue like the 09/12 reference!)
+    // Pass A: Base unsung face (Lens uses soft glowing accent hue like the 09/12 reference)
     ctx.fillStyle = isLensMode
       ? isIntro
         ? lensAccentHex
-        : `rgba(${lr}, ${lg}, ${lb}, 0.62)`
+        : syncMode === 'line' && (isWordActive || isWordSung)
+          ? '#EBF4FF'
+          : `rgba(${lr}, ${lg}, ${lb}, 0.52)`
       : isIntro
         ? 'rgba(248, 250, 252, 0.82)'
-        : 'rgba(248, 250, 252, 0.28)';
+        : syncMode === 'line' && (isWordActive || isWordSung)
+          ? '#FFFFFF'
+          : 'rgba(248, 250, 252, 0.26)';
     ctx.fillText(box.text, box.x, box.y);
 
-    // Pass B: Syllable-by-syllable luminous wipe fill
+    const buildFaceGradient = (isActiveHighlight: boolean): CanvasGradient => {
+      let grad: CanvasGradient;
+      if (isLensMode) {
+        grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.92, box.x, box.y + box.fontSize * 0.12);
+        grad.addColorStop(0, isActiveHighlight ? '#FFFFFF' : '#EBF4FF');
+        grad.addColorStop(0.5, isActiveHighlight ? '#DCEBFF' : lensAccentHex);
+        grad.addColorStop(1, isActiveHighlight ? lensAccentHex : `rgb(${Math.max(40, lr - 18)}, ${Math.max(70, lg - 14)}, ${lb})`);
+      } else if (mode === 'inferno' && (box.role === 'hero' || box.role === 'accent' || isActiveHighlight)) {
+        grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.9, box.x, box.y + box.fontSize * 0.1);
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(0.5, isActiveHighlight ? '#FED7AA' : '#FFF7ED');
+        grad.addColorStop(1, '#FB923C');
+      } else if (box.role === 'hero' || box.role === 'accent' || isActiveHighlight) {
+        grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.85, box.x + box.width, box.y + box.fontSize * 0.12);
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(0.45, this.coverTheme.softHex);
+        grad.addColorStop(1, '#FFFFFF');
+      } else {
+        grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.8, box.x, box.y);
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(1, '#E2E8F0');
+      }
+      return grad;
+    };
+
+    const drawClippedSegment = (
+      segX: number,
+      segW: number,
+      segProgress: number,
+      isActiveHighlight: boolean,
+      liftY: number
+    ) => {
+      const wipeX = segX + segW * segProgress;
+      const topY = box.y - box.fontSize * 1.16;
+      const clipH = box.fontSize * 1.56;
+
+      ctx.save();
+      ctx.beginPath();
+      if (mode === 'tide') {
+        ctx.moveTo(segX - 6, topY);
+        ctx.lineTo(wipeX, topY);
+        for (let i = 0; i <= 6; i++) {
+          const sy = topY + (i / 6) * clipH;
+          ctx.lineTo(wipeX + Math.sin(sy * 0.14 + nowSec * 8) * (4 + beat * 4) * wipeIntensity, sy);
+        }
+        ctx.lineTo(segX - 6, topY + clipH);
+        ctx.closePath();
+      } else if (mode === 'inferno') {
+        ctx.moveTo(segX - 6, topY);
+        ctx.lineTo(wipeX, topY);
+        for (let i = 0; i <= 8; i++) {
+          const sy = topY + (i / 8) * clipH;
+          ctx.lineTo(
+            wipeX + (Math.sin(sy * 0.24 + nowSec * 14) * 4 + Math.cos(sy * 0.42 - nowSec * 20) * 2.5) * wipeIntensity,
+            sy
+          );
+        }
+        ctx.lineTo(segX - 6, topY + clipH);
+        ctx.closePath();
+      } else {
+        ctx.rect(segX - 4, topY, segW * segProgress + 8, clipH);
+      }
+      ctx.clip();
+
+      if (isActiveHighlight) {
+        ctx.shadowColor = isLensMode
+          ? `rgba(${lr}, ${lg}, ${lb}, 0.72)`
+          : this.coverTheme.glowRgba(0.72);
+        ctx.shadowBlur = Math.max(10, box.fontSize * 0.24);
+      }
+      ctx.fillStyle = buildFaceGradient(isActiveHighlight);
+      ctx.fillText(box.text, box.x, box.y + liftY);
+
+      if (!isLensMode && (box.role === 'hero' || box.role === 'accent' || isActiveHighlight)) {
+        ctx.strokeStyle = isActiveHighlight ? 'rgba(255, 255, 255, 0.56)' : 'rgba(255, 255, 255, 0.34)';
+        ctx.lineWidth = 0.85;
+        ctx.strokeText(box.text, box.x, box.y + liftY);
+      }
+      ctx.restore();
+    };
+
+    // Pass B: Sync-tier-faithful highlight pass
     if (!isIntro) {
-      for (const s of box.syllableBoxes) {
-        const dur = Math.max(40, s.endMs - s.startMs);
-        const progress =
-          adjustedMs >= s.endMs ? 1 : adjustedMs > s.startMs ? (adjustedMs - s.startMs) / dur : 0;
-        if (progress <= 0) continue;
+      if (syncMode === 'syllable') {
+        // TRUE SYLLABLE SYNC: highlight the exact active syllable vividly inside Poster & Lens!
+        for (const s of box.syllableBoxes) {
+          const sState = computeSyllableState(s, adjustedMs);
+          if (sState.state === 'upcoming') continue;
 
-        const wipeX = s.x + s.width * progress;
-        const topY = box.y - box.fontSize * 1.12;
-        const clipH = box.fontSize * 1.5;
-
-        ctx.save();
-        ctx.beginPath();
-        if (mode === 'tide') {
-          ctx.moveTo(s.x - 6, topY);
-          ctx.lineTo(wipeX, topY);
-          for (let i = 0; i <= 6; i++) {
-            const sy = topY + (i / 6) * clipH;
-            ctx.lineTo(wipeX + Math.sin(sy * 0.14 + nowSec * 8) * (4 + beat * 4) * wipeIntensity, sy);
-          }
-          ctx.lineTo(s.x - 6, topY + clipH);
-          ctx.closePath();
-        } else if (mode === 'inferno') {
-          ctx.moveTo(s.x - 6, topY);
-          ctx.lineTo(wipeX, topY);
-          for (let i = 0; i <= 8; i++) {
-            const sy = topY + (i / 8) * clipH;
-            ctx.lineTo(
-              wipeX + (Math.sin(sy * 0.24 + nowSec * 14) * 4 + Math.cos(sy * 0.42 - nowSec * 20) * 2.5) * wipeIntensity,
-              sy
+          if (sState.state === 'active') {
+            // Soft luminous highlight wash behind the active syllable
+            ctx.save();
+            ctx.fillStyle = isLensMode
+              ? `rgba(${lr}, ${lg}, ${lb}, ${0.22 + sState.pulse * 0.14})`
+              : this.coverTheme.glowRgba(0.2 + sState.pulse * 0.14);
+            drawRoundedRect(
+              ctx,
+              s.x - 4,
+              box.y - box.fontSize * 0.88,
+              s.width + 8,
+              box.fontSize * 1.04,
+              Math.max(6, box.fontSize * 0.12)
             );
+            ctx.fill();
+            ctx.restore();
+
+            const liftY = this.reducedMotion ? 0 : -sState.pulse * Math.max(2, box.fontSize * 0.04);
+            drawClippedSegment(s.x, s.width, Math.max(0.18, sState.progress), true, liftY);
+
+            // Crisp glowing underline strictly under the active syllable
+            ctx.save();
+            const uH = Math.max(2.5, box.fontSize * 0.052);
+            const uY = box.y + Math.max(5, box.fontSize * 0.1);
+            ctx.shadowColor = isLensMode ? lensAccentHex : this.coverTheme.softHex;
+            ctx.shadowBlur = 12;
+            ctx.fillStyle = isLensMode ? '#EBF4FF' : this.coverTheme.softHex;
+            drawRoundedRect(ctx, s.x, uY, s.width, uH, uH * 0.5);
+            ctx.fill();
+            ctx.restore();
+
+            frontierX = s.x + s.width * sState.progress;
+            frontierY = box.y;
+            active = true;
+          } else {
+            drawClippedSegment(s.x, s.width, 1, false, 0);
           }
-          ctx.lineTo(s.x - 6, topY + clipH);
-          ctx.closePath();
-        } else {
-          ctx.rect(s.x - 6, topY, s.width * progress + 12, clipH);
         }
-        ctx.clip();
-
-        let grad: CanvasGradient;
-        if (isLensMode) {
-          // Luminous electric accent fill matching the 09/12 Lens card, brightening slightly at active peak
-          grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.9, box.x, box.y + box.fontSize * 0.12);
-          grad.addColorStop(0, isWordActive ? '#EBF4FF' : lensAccentHex);
-          grad.addColorStop(0.45, lensAccentHex);
-          grad.addColorStop(1, `rgb(${Math.max(40, lr - 18)}, ${Math.max(70, lg - 14)}, ${lb})`);
-        } else if (mode === 'inferno' && (box.role === 'hero' || box.role === 'accent')) {
-          grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.9, box.x, box.y + box.fontSize * 0.1);
-          grad.addColorStop(0, '#FFFFFF');
-          grad.addColorStop(0.55, '#FFF7ED');
-          grad.addColorStop(1, '#FB923C');
-        } else if (box.role === 'hero' || box.role === 'accent') {
-          grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.85, box.x + box.width, box.y + box.fontSize * 0.12);
-          grad.addColorStop(0, '#FFFFFF');
-          grad.addColorStop(0.42, this.coverTheme.softHex);
-          grad.addColorStop(1, '#FFFFFF');
-        } else {
-          grad = ctx.createLinearGradient(box.x, box.y - box.fontSize * 0.8, box.x, box.y);
-          grad.addColorStop(0, '#FFFFFF');
-          grad.addColorStop(1, '#E2E8F0');
+      } else if (syncMode === 'word') {
+        // TRUE WORD SYNC: highlight the whole active word cleanly (no mid-word syllable breaks)
+        if (wordState.state !== 'upcoming') {
+          const isAct = wordState.state === 'active';
+          if (isAct) {
+            ctx.save();
+            ctx.fillStyle = isLensMode
+              ? `rgba(${lr}, ${lg}, ${lb}, ${0.18 + wordState.pulse * 0.1})`
+              : this.coverTheme.glowRgba(0.16 + wordState.pulse * 0.1);
+            drawRoundedRect(
+              ctx,
+              box.x - 6,
+              box.y - box.fontSize * 0.88,
+              box.width + 12,
+              box.fontSize * 1.04,
+              Math.max(7, box.fontSize * 0.14)
+            );
+            ctx.fill();
+            ctx.restore();
+          }
+          const liftY = isAct && !this.reducedMotion ? -wordState.pulse * Math.max(1.5, box.fontSize * 0.032) : 0;
+          drawClippedSegment(box.x, box.width, wordProgress, isAct, liftY);
+          if (isAct) {
+            frontierX = box.x + box.width * wordProgress;
+            frontierY = box.y;
+            active = true;
+          }
         }
-
-        ctx.fillStyle = grad;
+      } else {
+        // TRUE LINE SYNC / PLAIN: illuminate the entire active line cohesively as one unit
+        ctx.save();
+        if (isWordActive) {
+          ctx.shadowColor = isLensMode
+            ? `rgba(${lr}, ${lg}, ${lb}, 0.48)`
+            : this.coverTheme.glowRgba(0.36);
+          ctx.shadowBlur = Math.max(10, box.fontSize * 0.2);
+        }
+        ctx.fillStyle = buildFaceGradient(isWordActive);
         ctx.fillText(box.text, box.x, box.y);
-
-        // Specular bevel catchlight on front edge of 3D hero/accent glyphs
         if (!isLensMode && (box.role === 'hero' || box.role === 'accent')) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
           ctx.lineWidth = 0.85;
           ctx.strokeText(box.text, box.x, box.y);
         }
         ctx.restore();
-
-        if (progress > 0 && progress < 1) {
-          frontierX = wipeX;
-          frontierY = box.y;
-          active = true;
-        }
       }
     } else if (!isLensMode && (box.role === 'hero' || box.role === 'accent')) {
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
@@ -644,17 +893,25 @@ export class LyricWallpaperEngine {
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Subtle top/bottom depth-of-field edge softening veil
-    const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.14);
-    topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.36)');
-    topVeil.addColorStop(1, 'rgba(2, 4, 10, 0)');
-    ctx.fillStyle = topVeil;
+    // 2. Cached top/bottom depth-of-field edge softening veils
+    const veilKey = `${w}x${h}`;
+    if (veilKey !== this.cachedLensVeilKey || !this.cachedTopVeil || !this.cachedBotVeil) {
+      this.cachedLensVeilKey = veilKey;
+      const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.14);
+      topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.36)');
+      topVeil.addColorStop(1, 'rgba(2, 4, 10, 0)');
+      this.cachedTopVeil = topVeil;
+
+      const botVeil = ctx.createLinearGradient(0, h * 0.86, 0, h);
+      botVeil.addColorStop(0, 'rgba(2, 4, 10, 0)');
+      botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.42)');
+      this.cachedBotVeil = botVeil;
+    }
+
+    ctx.fillStyle = this.cachedTopVeil;
     ctx.fillRect(0, 0, w, h * 0.14);
 
-    const botVeil = ctx.createLinearGradient(0, h * 0.86, 0, h);
-    botVeil.addColorStop(0, 'rgba(2, 4, 10, 0)');
-    botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.42)');
-    ctx.fillStyle = botVeil;
+    ctx.fillStyle = this.cachedBotVeil;
     ctx.fillRect(0, h * 0.86, w, h);
 
     // 3. Whisper-soft coated glass halation bloom at focal point
@@ -670,6 +927,183 @@ export class LyricWallpaperEngine {
     ctx.fill();
 
     ctx.restore();
+  }
+
+  /**
+   * Renders a blurred Lens word once into a tight offscreen canvas sprite instead of
+   * calling ctx.filter="blur()" on the full DPR main canvas every frame (10x-25x faster on long lines).
+   */
+  private getBlurredLensWordSprite(
+    box: PosterWordBox,
+    family: string,
+    blurQuant: number,
+    isPast: boolean,
+    isIntro: boolean
+  ): { canvas: HTMLCanvasElement; drawX: number; drawY: number; drawW: number; drawH: number } {
+    const [cr, cg, cb] = this.coverTheme.rgb;
+    const lr = Math.round(cr * 0.68 + 132 * 0.32);
+    const lg = Math.round(cg * 0.68 + 186 * 0.32);
+    const lb = Math.round(cb * 0.68 + 255 * 0.32);
+    const key = `${box.text}|${box.role}|${Math.round(box.fontSize * 10)}|${family}|${blurQuant}|${isPast ? 1 : 0}|${isIntro ? 1 : 0}|${lr},${lg},${lb}`;
+    const hit = this.lensWordSpriteCache.get(key);
+    if (hit) return hit;
+
+    // Simple bounded LRU eviction
+    if (this.lensWordSpriteCache.size >= 72) {
+      const oldest = this.lensWordSpriteCache.keys().next().value;
+      if (oldest) this.lensWordSpriteCache.delete(oldest);
+    }
+
+    const pad = Math.ceil(blurQuant * 2.6 + box.fontSize * 0.24 + 8);
+    const extraRight = box.role === 'hero' && matchWordGlyph(box.text) ? box.fontSize * 0.96 : 0;
+    const localW = Math.ceil(box.width + extraRight + pad * 2);
+    const localH = Math.ceil(box.fontSize * 1.4 + pad * 2);
+    const scale = Math.min(1.5, Math.max(1, this.dpr * 0.75));
+
+    const sprite = document.createElement('canvas');
+    sprite.width = Math.max(16, Math.ceil(localW * scale));
+    sprite.height = Math.max(16, Math.ceil(localH * scale));
+    const sCtx = sprite.getContext('2d');
+    if (sCtx) {
+      sCtx.scale(scale, scale);
+      const originX = pad;
+      const originY = pad + box.fontSize * 1.0;
+
+      // Render crisp word onto tiny offscreen scratch canvas, then apply blur strictly to that tiny box
+      const raw = document.createElement('canvas');
+      raw.width = sprite.width;
+      raw.height = sprite.height;
+      const rCtx = raw.getContext('2d');
+      if (rCtx) {
+        rCtx.scale(scale, scale);
+        this.setFont(rCtx, family, box.fontSize, box.fontWeight, box.italic, box.letterSpacing);
+        rCtx.textAlign = 'left';
+        const lensAccentHex = `rgb(${lr}, ${lg}, ${lb})`;
+
+        if (box.role === 'boxed') {
+          const padX = box.fontSize * 0.16;
+          const padTop = box.fontSize * 0.08;
+          const padBot = box.fontSize * 0.14;
+          rCtx.fillStyle = isPast ? lensAccentHex : `rgba(${lr}, ${lg}, ${lb}, ${isIntro ? 0.92 : 0.72})`;
+          drawRoundedRect(
+            rCtx,
+            originX - padX,
+            originY - box.fontSize * 0.84 - padTop,
+            box.width + padX * 2,
+            box.fontSize * 0.94 + padTop + padBot,
+            Math.max(4, box.fontSize * 0.08)
+          );
+          rCtx.fill();
+          rCtx.fillStyle = '#050814';
+          rCtx.fillText(box.text, originX, originY);
+        } else {
+          // Chromatic aberration fringe ONLY on strongly blurred upcoming words
+          if (!isPast && !isIntro && blurQuant >= 2.0) {
+            const caOffset = Math.min(2.2, blurQuant * 0.28);
+            rCtx.save();
+            rCtx.globalCompositeOperation = 'screen';
+            rCtx.globalAlpha = 0.26;
+            rCtx.fillStyle = '#38bdf8';
+            rCtx.fillText(box.text, originX - caOffset, originY);
+            rCtx.fillStyle = this.coverTheme.softHex;
+            rCtx.fillText(box.text, originX + caOffset, originY);
+            rCtx.restore();
+          }
+          // Subtle 2-layer extrusion
+          const depthScale = Math.max(0.55, Math.min(1.6, box.fontSize / 64)) * box.depth;
+          rCtx.fillStyle = `rgba(${Math.round(6 + cr * 0.14)}, ${Math.round(10 + cg * 0.14)}, ${Math.round(22 + cb * 0.16)}, ${isPast ? 0.72 : 0.35})`;
+          rCtx.fillText(box.text, originX + 1.5 * depthScale, originY + 1.8 * depthScale);
+
+          rCtx.fillStyle = isPast ? lensAccentHex : `rgba(${lr}, ${lg}, ${lb}, ${isIntro ? 0.9 : 0.56})`;
+          rCtx.fillText(box.text, originX, originY);
+
+          if (box.role === 'hero') {
+            const glyph = matchWordGlyph(box.text);
+            if (glyph) {
+              drawWordGlyph(
+                rCtx,
+                glyph,
+                originX + box.width + box.fontSize * 0.52,
+                originY - box.fontSize * 0.32,
+                box.fontSize * 0.36,
+                isPast ? lensAccentHex : `rgba(${lr}, ${lg}, ${lb}, 0.65)`,
+                '#040712'
+              );
+            }
+          }
+        }
+        this.clearLetterSpacing(rCtx);
+      }
+
+      if (this.supportsFilter && blurQuant > 0.1) {
+        sCtx.filter = `blur(${blurQuant.toFixed(1)}px)`;
+      }
+      sCtx.drawImage(raw, 0, 0, localW, localH);
+      if (this.supportsFilter) sCtx.filter = 'none';
+    }
+
+    const entry = {
+      canvas: sprite,
+      drawX: box.x - pad,
+      drawY: box.y - pad - box.fontSize * 1.0,
+      drawW: localW,
+      drawH: localH,
+    };
+    this.lensWordSpriteCache.set(key, entry);
+    return entry;
+  }
+
+  /**
+   * Pre-blurs inactive Aura scrolling lines into tight offscreen sprites once per line/blur bucket.
+   */
+  private getBlurredAuraLineSprite(
+    text: string,
+    family: string,
+    fontSize: number,
+    maxListW: number,
+    blurQuant: number
+  ): { canvas: HTMLCanvasElement; padX: number; padY: number; drawW: number; drawH: number } {
+    const fKey = Math.round(fontSize * 2) / 2;
+    const wKey = Math.round(maxListW / 8) * 8;
+    const key = `${text}|${family}|${fKey}|${wKey}|${blurQuant}`;
+    const hit = this.auraLineSpriteCache.get(key);
+    if (hit) return hit;
+
+    if (this.auraLineSpriteCache.size >= 56) {
+      const oldest = this.auraLineSpriteCache.keys().next().value;
+      if (oldest) this.auraLineSpriteCache.delete(oldest);
+    }
+
+    const padX = Math.ceil(blurQuant * 2.4 + 10);
+    const padY = Math.ceil(blurQuant * 2.4 + fontSize * 0.35);
+    this.setFont(this.ctx, family, fKey, 600, false, -fKey * 0.025);
+    const measuredW = Math.min(wKey, this.ctx.measureText(text).width);
+    this.clearLetterSpacing(this.ctx);
+
+    const drawW = Math.max(24, Math.ceil(measuredW + padX * 2));
+    const drawH = Math.max(20, Math.ceil(fKey * 1.3 + padY * 2));
+    const scale = Math.min(1.3, Math.max(1, this.dpr * 0.65));
+
+    const sprite = document.createElement('canvas');
+    sprite.width = Math.max(16, Math.ceil(drawW * scale));
+    sprite.height = Math.max(16, Math.ceil(drawH * scale));
+    const sCtx = sprite.getContext('2d');
+    if (sCtx) {
+      sCtx.scale(scale, scale);
+      if (this.supportsFilter && blurQuant > 0.1) {
+        sCtx.filter = `blur(${blurQuant.toFixed(1)}px)`;
+      }
+      this.setFont(sCtx, family, fKey, 600, false, -fKey * 0.025);
+      sCtx.textAlign = 'left';
+      sCtx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+      sCtx.fillText(text, padX, padY + fKey * 0.95, wKey);
+      this.clearLetterSpacing(sCtx);
+      if (this.supportsFilter) sCtx.filter = 'none';
+    }
+
+    const entry = { canvas: sprite, padX, padY, drawW, drawH };
+    this.auraLineSpriteCache.set(key, entry);
+    return entry;
   }
 
   /**
@@ -696,26 +1130,33 @@ export class LyricWallpaperEngine {
     lh: number;
     activeWordBox: PosterWordBox | null;
   } {
+    const syncMode = getSyncDisplayMode(track.syncTier);
     const isIntro = activeIndex === -1;
     const centerX = w * 0.5;
     const centerY = h * 0.47;
     const boxSize = Math.max(260, Math.min(w * 0.64, h * 0.56, 560));
 
-    // Enable signature tilted accent badge + hero vector glyph ONLY in Lens mode (exact 09/12 reference)
-    const layout = computeSquareWordLayout(
-      line,
-      centerX,
-      centerY,
-      boxSize,
-      isLensMode,
-      settings.manualWordScale,
-      (text, fontSize, weight, italic, letterSpacing) => {
-        this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
-        const m = ctx.measureText(text).width;
-        this.clearLetterSpacing(ctx);
-        return m;
-      }
-    );
+    // Memoize square poster layout so we run 0 measureText calls/frame while a line plays
+    const sqKey = `${track.id}|${line.index}|${line.text}|${w}x${h}|${isLensMode ? 1 : 0}|${family}|${settings.manualWordScale.toFixed(2)}`;
+    let layout = this.cachedSquareLayout;
+    if (!layout || sqKey !== this.cachedSquareKey) {
+      this.cachedSquareKey = sqKey;
+      layout = computeSquareWordLayout(
+        line,
+        centerX,
+        centerY,
+        boxSize,
+        isLensMode,
+        settings.manualWordScale,
+        (text, fontSize, weight, italic, letterSpacing) => {
+          this.setFont(ctx, family, fontSize, weight, italic, letterSpacing);
+          const m = ctx.measureText(text).width;
+          this.clearLetterSpacing(ctx);
+          return m;
+        }
+      );
+      this.cachedSquareLayout = layout;
+    }
 
     const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * (line.isPeak ? 0.026 : 0.013));
     ctx.save();
@@ -728,36 +1169,7 @@ export class LyricWallpaperEngine {
     }
     ctx.translate(-centerX, -centerY);
 
-    // Subtle square poster guide corners on Poster mode only (keeps Lens ultra-clean like 09/12 reference)
-    if (!isLensMode && settings.showNeighbors && (line.isPeak || isIntro)) {
-      const b = layout.bounds;
-      const tick = 14;
-      ctx.save();
-      ctx.strokeStyle = this.coverTheme.glowRgba(0.28);
-      ctx.lineWidth = 1.1;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      // Top-left
-      ctx.moveTo(b.x, b.y + tick);
-      ctx.lineTo(b.x, b.y);
-      ctx.lineTo(b.x + tick, b.y);
-      // Top-right
-      ctx.moveTo(b.x + b.size - tick, b.y);
-      ctx.lineTo(b.x + b.size, b.y);
-      ctx.lineTo(b.x + b.size, b.y + tick);
-      // Bottom-right
-      ctx.moveTo(b.x + b.size - tick, b.y + b.size);
-      ctx.lineTo(b.x + b.size, b.y + b.size);
-      ctx.lineTo(b.x + b.size, b.y + b.size - tick);
-      // Bottom-left
-      ctx.moveTo(b.x, b.y + b.size - tick);
-      ctx.lineTo(b.x, b.y + b.size);
-      ctx.lineTo(b.x + tick, b.y + b.size);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Minimal eyebrow above the square frame (track metadata or section label — never duplicate lyrics)
+    // Minimal eyebrow above the square frame (no corner L-brackets, no duplicate lyrics)
     const eyebrowText = isIntro
       ? `${track.title} · ${track.artist}`
       : line.isPeak && line.sectionLabel
@@ -775,7 +1187,7 @@ export class LyricWallpaperEngine {
 
     // Determine currently active word index for Lens optical focus rack
     let activeWordIdx = 0;
-    if (!isIntro) {
+    if (!isIntro && syncMode !== 'line') {
       const hit = line.words.findIndex((wd) => adjustedMs >= wd.startMs && adjustedMs <= wd.endMs);
       if (hit >= 0) {
         activeWordIdx = hit;
@@ -792,7 +1204,7 @@ export class LyricWallpaperEngine {
     let activeWordBox: PosterWordBox | null = null;
 
     // In Lens mode, render back-to-front so blurred words stay behind the razor-sharp focused word
-    const orderedWords = isLensMode
+    const orderedWords = isLensMode && syncMode !== 'line'
       ? [...layout.words].sort(
           (a, b) =>
             Math.abs(b.wordIndex - activeWordIdx) - Math.abs(a.wordIndex - activeWordIdx)
@@ -800,23 +1212,47 @@ export class LyricWallpaperEngine {
       : layout.words;
 
     for (const box of orderedWords) {
-      const focus = isLensMode ? computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro) : null;
+      // In honest line-sync mode, keep the entire line sharp instead of fake word-by-word lens blurring
+      const focus = isLensMode
+        ? syncMode === 'line'
+          ? { state: 'active' as const, blurPx: 0, opacity: 1, zLift: 0.45 }
+          : computeWordLensFocus(box.wordIndex, activeWordIdx, isIntro)
+        : null;
       if (box.wordIndex === activeWordIdx) {
         activeWordBox = box;
       }
 
-      ctx.save();
-      if (isLensMode && focus && !isIntro && focus.state !== 'active') {
-        if (this.supportsFilter && focus.blurPx > 0.1) {
-          ctx.filter = `blur(${focus.blurPx.toFixed(2)}px)`;
-        }
+      // FAST PATH: Blit pre-blurred offscreen word sprite for out-of-focus Lens words (ZERO full-canvas blur!)
+      if (isLensMode && focus && !isIntro && focus.state !== 'active' && focus.blurPx > 0.1) {
+        const blurQuant = Math.max(0.5, Math.round(focus.blurPx * 2) / 2);
+        const sprite = this.getBlurredLensWordSprite(
+          box,
+          family,
+          blurQuant,
+          focus.state === 'past',
+          isIntro
+        );
+        const wobble = this.reducedMotion ? 0 : Math.sin(nowSec * 1.15 + box.wordIndex * 1.65) * 0.006;
+        const floatY = this.reducedMotion ? 0 : Math.cos(nowSec * 1.35 + box.wordIndex * 2.05) * 1.6 * box.depth;
+        const lensLiftScale = 0.96 + focus.zLift * 0.09;
+
+        ctx.save();
         ctx.globalAlpha = focus.opacity;
+        ctx.translate(box.centerX, box.centerY + floatY);
+        ctx.rotate(box.rotationRad + wobble);
+        ctx.scale(box.scaleX * lensLiftScale, lensLiftScale);
+        ctx.translate(-box.centerX, -box.centerY);
+        ctx.drawImage(sprite.canvas, sprite.drawX, sprite.drawY, sprite.drawW, sprite.drawH);
+        ctx.restore();
+        continue;
       }
 
       const res = this.drawWipedWordContent(
         ctx,
         settings.mode,
         box,
+        line,
+        syncMode,
         family,
         adjustedMs,
         nowSec,
@@ -832,14 +1268,10 @@ export class LyricWallpaperEngine {
         fy = res.frontierY;
         lh = box.fontSize;
       }
-      if (this.supportsFilter) {
-        ctx.filter = 'none';
-      }
-      ctx.restore();
     }
 
     ctx.restore();
-    return { hasFrontier, fx, fy, lh, activeWordBox };
+    return { hasFrontier, fx, fy, lh, activeWordBox: syncMode === 'line' ? null : activeWordBox };
   }
 
   /**
@@ -999,37 +1431,174 @@ export class LyricWallpaperEngine {
           : Math.max(0.12, 0.44 - absD * 0.1);
       const fSize = isCurrent ? activeFont : activeFont * Math.max(0.84, 0.94 - absD * 0.02);
 
-      ctx.save();
-      if (this.supportsFilter && !isCurrent) {
-        const blurPx = isPast
+      if (!isCurrent) {
+        // Offscreen cached blurred sprite for inactive Aura lines (ZERO full-canvas ctx.filter!)
+        const blurRaw = isPast
           ? Math.min(1.5, 0.3 + absD * 0.26)
-          : Math.min(5.2, 2.0 + absD * 1.15);
-        ctx.filter = `blur(${blurPx.toFixed(2)}px)`;
+          : Math.min(5.0, 2.0 + absD * 1.1);
+        const blurQuant = Math.max(0.5, Math.round(blurRaw * 2) / 2);
+        const sp = this.getBlurredAuraLineSprite(line.text, family, fSize, maxListW, blurQuant);
+        const drawX = hidePlayer ? listX - sp.drawW * 0.5 : listX - sp.padX;
+        const drawY = y - sp.padY - (Math.round(fSize * 2) / 2) * 0.95;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(sp.canvas, drawX, drawY, sp.drawW, sp.drawH);
+        ctx.restore();
+        continue;
       }
+
+      ctx.save();
       ctx.globalAlpha = alpha;
       ctx.textAlign = hidePlayer ? 'center' : 'left';
-      this.setFont(
-        ctx,
-        family,
-        fSize,
-        isCurrent ? 800 : 600,
-        false,
-        -fSize * 0.025
-      );
-      ctx.fillStyle = isCurrent ? '#FFFFFF' : 'rgba(226, 232, 240, 0.9)';
-      ctx.fillText(line.text, listX, y, maxListW);
+      this.setFont(ctx, family, fSize, 800, false, -fSize * 0.025);
 
-      // Subtle luminous accent underline on active line
-      if (isCurrent) {
-        const lPct = Math.max(
-          0,
-          Math.min(1, (adjustedMs - line.startMs) / Math.max(400, line.endMs - line.startMs))
-        );
-        const tw = Math.min(maxListW, ctx.measureText(line.text).width);
-        ctx.fillStyle = this.coverTheme.softHex;
-        ctx.globalAlpha = 0.72;
-        const barLeft = hidePlayer ? listX - tw * 0.5 : listX;
-        ctx.fillRect(barLeft, y + 10, tw * lPct, 2);
+      const syncMode = getSyncDisplayMode(track.syncTier);
+
+      if ((syncMode === 'syllable' || syncMode === 'word') && line.words.length > 0) {
+        // Memoize active Aura line token measurements so we run 0 measureText calls/frame while line holds
+        const mKey = `${track.id}|${line.index}|${Math.round(fSize * 2)}|${family}|${Math.round(maxListW)}`;
+        let meas = this.auraActiveCache.get(mKey);
+        if (!meas) {
+          if (this.auraActiveCache.size >= 24) {
+            const oldest = this.auraActiveCache.keys().next().value;
+            if (oldest) this.auraActiveCache.delete(oldest);
+          }
+          const spaceRaw = Math.max(6, ctx.measureText(' ').width);
+          const rawWordW = line.words.map((wd) => ctx.measureText(wd.text).width);
+          const rawLineW =
+            rawWordW.reduce((s, mw) => s + mw, 0) + Math.max(0, line.words.length - 1) * spaceRaw;
+          const fitScale = rawLineW > maxListW ? maxListW / rawLineW : 1;
+          const renderFont = fSize * fitScale;
+          this.setFont(ctx, family, renderFont, 800, false, -renderFont * 0.025);
+          const spaceW = Math.max(5, ctx.measureText(' ').width);
+          const words = line.words.map((wd) => {
+            const width = ctx.measureText(wd.text).width;
+            const syllWidths = wd.syllables.map((sy) => Math.max(1, ctx.measureText(sy.text).width));
+            return { width, syllWidths };
+          });
+          meas = { renderFont, spaceW, rawLineW, fitScale, words };
+          this.auraActiveCache.set(mKey, meas);
+        } else {
+          this.setFont(ctx, family, meas.renderFont, 800, false, -meas.renderFont * 0.025);
+        }
+
+        const { renderFont, spaceW, rawLineW, fitScale, words: wordMetrics } = meas;
+        let curX = hidePlayer ? listX - rawLineW * fitScale * 0.5 : listX;
+        ctx.textAlign = 'left';
+
+        for (let wi = 0; wi < line.words.length; wi++) {
+          const wd = line.words[wi];
+          const wWidth = wordMetrics[wi].width;
+
+          if (syncMode === 'syllable' && wd.syllables.length > 0) {
+            const sWidths = wordMetrics[wi].syllWidths;
+            const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
+            let sx = curX;
+
+            for (let si = 0; si < wd.syllables.length; si++) {
+              const sy = wd.syllables[si];
+              const sw = (sWidths[si] / sSum) * wWidth;
+              const sState = computeSyllableState(sy, adjustedMs);
+
+              if (sState.state === 'active') {
+                const liftY = this.reducedMotion ? 0 : -sState.pulse * 2.2;
+                // Luminous cover-adaptive pill behind the active syllable
+                ctx.save();
+                ctx.fillStyle = this.coverTheme.glowRgba(0.28 + sState.pulse * 0.14);
+                drawRoundedRect(
+                  ctx,
+                  sx - 3,
+                  y - renderFont * 0.86 + liftY,
+                  sw + 6,
+                  renderFont * 1.12,
+                  Math.max(5, renderFont * 0.18)
+                );
+                ctx.fill();
+
+                ctx.shadowColor = this.coverTheme.softHex;
+                ctx.shadowBlur = 14;
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillText(sy.text, sx, y + liftY);
+
+                // Razor-sharp glowing accent underline directly under the active syllable
+                ctx.fillStyle = this.coverTheme.softHex;
+                drawRoundedRect(
+                  ctx,
+                  sx - 1,
+                  y + renderFont * 0.24 + liftY,
+                  sw + 2,
+                  Math.max(2.5, renderFont * 0.085),
+                  2
+                );
+                ctx.fill();
+                ctx.restore();
+              } else {
+                ctx.fillStyle =
+                  sState.state === 'past'
+                    ? '#FFFFFF'
+                    : 'rgba(226, 232, 240, 0.34)';
+                ctx.fillText(sy.text, sx, y);
+              }
+              sx += sw;
+            }
+          } else {
+            // Word sync: highlight whole word cleanly with zero mid-word breaks
+            const wState = computeWordState(wd, adjustedMs);
+            if (wState.state === 'active') {
+              const liftY = this.reducedMotion ? 0 : -wState.pulse * 2.0;
+              ctx.save();
+              ctx.fillStyle = this.coverTheme.glowRgba(0.24 + wState.pulse * 0.12);
+              drawRoundedRect(
+                ctx,
+                curX - 5,
+                y - renderFont * 0.86 + liftY,
+                wWidth + 10,
+                renderFont * 1.12,
+                Math.max(6, renderFont * 0.2)
+              );
+              ctx.fill();
+
+              ctx.shadowColor = this.coverTheme.softHex;
+              ctx.shadowBlur = 14;
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillText(wd.text, curX, y + liftY);
+
+              ctx.fillStyle = this.coverTheme.softHex;
+              drawRoundedRect(
+                ctx,
+                curX,
+                y + renderFont * 0.24 + liftY,
+                wWidth,
+                Math.max(2.5, renderFont * 0.08),
+                2
+              );
+              ctx.fill();
+              ctx.restore();
+            } else {
+              ctx.fillStyle =
+                wState.state === 'past'
+                  ? '#FFFFFF'
+                  : 'rgba(226, 232, 240, 0.34)';
+              ctx.fillText(wd.text, curX, y);
+            }
+          }
+
+          curX += wWidth + spaceW;
+        }
+      } else {
+        // Line sync (or inactive lines): clean full-line rendering
+        ctx.fillStyle = isCurrent ? '#FFFFFF' : 'rgba(226, 232, 240, 0.9)';
+        ctx.fillText(line.text, listX, y, maxListW);
+
+        // Subtle luminous accent underline on active line
+        if (isCurrent) {
+          const lPct = computeLineState(line, adjustedMs).progress;
+          const tw = Math.min(maxListW, ctx.measureText(line.text).width);
+          ctx.fillStyle = this.coverTheme.softHex;
+          ctx.globalAlpha = 0.72;
+          const barLeft = hidePlayer ? listX - tw * 0.5 : listX;
+          ctx.fillRect(barLeft, y + 10, tw * lPct, 2);
+        }
       }
 
       if (this.supportsFilter) {
@@ -1044,17 +1613,244 @@ export class LyricWallpaperEngine {
   /**
    * Layout 3: Constellation Words (exact Image 3 `06 / 12` — Words plotted as connected stars!)
    */
+  private spawnConstellationBurst(x: number, y: number, color: string, isBig: boolean): void {
+    if (this.reducedMotion) return;
+    this.constellationPulses.push({
+      x,
+      y,
+      radius: isBig ? 8 : 5,
+      maxRadius: isBig ? 96 : 52,
+      life: 0,
+      maxLife: isBig ? 0.72 : 0.45,
+      color,
+      lineWidth: isBig ? 2.1 : 1.3,
+    });
+    const count = isBig ? 14 : 6;
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.25;
+      const spd = (isBig ? 75 : 42) + Math.random() * (isBig ? 90 : 48);
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(angle) * spd,
+        vy: Math.sin(angle) * spd,
+        size: (isBig ? 2.8 : 1.9) + Math.random() * 1.4,
+        life: 0,
+        maxLife: 0.42 + Math.random() * 0.34,
+        kind: 'starburst',
+        hue: this.coverTheme.hue,
+        alpha: isBig ? 0.92 : 0.72,
+        seed: Math.random() * 100,
+      });
+    }
+  }
+
+  private drawConstellationSnapshot(
+    ctx: CanvasRenderingContext2D,
+    nodes: ConstellationWordNode[],
+    line: LyricLine,
+    syncMode: SyncDisplayMode,
+    family: string,
+    adjustedMs: number,
+    nowSec: number,
+    beat: number,
+    color: string,
+    envAlpha: number,
+    driftY: number,
+    scale: number,
+    threadProgress: number,
+    elapsedInLineSec: number,
+    isOutgoing: boolean,
+    isIntro: boolean,
+    activeWordIdx: number,
+    w: number,
+    h: number
+  ): void {
+    if (nodes.length === 0 || envAlpha <= 0.01) return;
+
+    ctx.save();
+    ctx.globalAlpha = envAlpha;
+    ctx.translate(w * 0.5, h * 0.48 + driftY);
+    ctx.scale(scale, scale);
+    ctx.translate(-w * 0.5, -h * 0.48);
+
+    // 1. Sequential luminous constellation threads with animated draw-in & comet pulse
+    const totalSegments = Math.max(1, nodes.length - 1);
+    for (let i = 1; i < nodes.length; i++) {
+      const prev = nodes[i - 1];
+      const cur = nodes[i];
+      const segProgress = isOutgoing
+        ? 1
+        : Math.max(0, Math.min(1, threadProgress * totalSegments - (i - 1)));
+      if (segProgress <= 0.01) continue;
+
+      const endX = prev.starX + (cur.starX - prev.starX) * segProgress;
+      const endY = prev.starY + (cur.starY - prev.starY) * segProgress;
+      const isLit = !isIntro && (syncMode === 'line' || i <= activeWordIdx);
+
+      ctx.save();
+      if (isLit) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+      }
+      ctx.strokeStyle = isLit
+        ? isOutgoing
+          ? color
+          : this.coverTheme.glowRgba(0.84)
+        : 'rgba(186, 214, 255, 0.28)';
+      ctx.lineWidth = isLit ? 1.8 : 1.0;
+      ctx.beginPath();
+      ctx.moveTo(prev.starX, prev.starY);
+      ctx.lineTo(endX, endY);
+      ctx.stroke();
+
+      // Travelling energy comet pulse along the active segment into the current star
+      if (!isOutgoing && !isIntro && syncMode !== 'line' && i === activeWordIdx && !this.reducedMotion) {
+        const wSpan = Math.max(80, cur.word.endMs - cur.word.startMs);
+        const travel = Math.max(0, Math.min(1, (adjustedMs - (prev.word.endMs - 140)) / (wSpan * 0.72)));
+        const cx = prev.starX + (cur.starX - prev.starX) * travel;
+        const cy = prev.starY + (cur.starY - prev.starY) * travel;
+        const tailT = Math.max(0, travel - 0.28);
+        const tx = prev.starX + (cur.starX - prev.starX) * tailT;
+        const ty = prev.starY + (cur.starY - prev.starY) * tailT;
+
+        ctx.globalCompositeOperation = 'lighter';
+        const grad = ctx.createLinearGradient(tx, ty, cx, cy);
+        grad.addColorStop(0, 'rgba(255,255,255,0)');
+        grad.addColorStop(1, '#FFFFFF');
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(cx, cy);
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 2. Plot crisp multi-layered star flares & labels with staggered fade-in reveal
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const reveal = isOutgoing
+        ? { alpha: 1, scale: 1, offsetY: 0 }
+        : computeStarReveal(elapsedInLineSec, i, nodes.length);
+      if (reveal.alpha <= 0.01) continue;
+
+      const isActive = !isIntro && (syncMode === 'line' ? true : node.wordIndex === activeWordIdx);
+      const isLit = !isIntro && (syncMode === 'line' || node.wordIndex < activeWordIdx);
+      const starColor = isActive || isLit ? color : 'rgba(226, 232, 240, 0.7)';
+      const sy = node.starY + reveal.offsetY;
+
+      ctx.save();
+      ctx.globalAlpha = envAlpha * reveal.alpha;
+      ctx.translate(node.starX, sy);
+      ctx.scale(reveal.scale, reveal.scale);
+      ctx.translate(-node.starX, -sy);
+
+      drawStarFlare(
+        ctx,
+        node.starX,
+        sy,
+        node.role === 'hero' ? 12 : 8.5,
+        starColor,
+        isActive && !isOutgoing && (syncMode !== 'line' || node.role === 'hero'),
+        nowSec,
+        beat
+      );
+
+      ctx.save();
+      ctx.textAlign = 'center';
+      this.setFont(
+        ctx,
+        family,
+        node.fontSize,
+        node.fontWeight,
+        false,
+        -node.fontSize * 0.03
+      );
+      ctx.shadowColor = isActive ? color : 'rgba(0, 0, 0, 0.85)';
+      ctx.shadowBlur = isActive ? 16 : 6;
+      ctx.shadowOffsetX = isActive ? 0 : 1.5;
+      ctx.shadowOffsetY = isActive ? 0 : 2;
+
+      const ly = node.labelY + reveal.offsetY;
+
+      if (!isOutgoing && !isIntro && syncMode === 'syllable' && isActive && node.word.syllables.length > 1) {
+        // Highlight active syllable right on the constellation star label too
+        const fullW = ctx.measureText(node.text).width;
+        const sWidths = node.word.syllables.map((s) => Math.max(1, ctx.measureText(s.text).width));
+        const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
+        let sx = node.labelX - fullW * 0.5;
+        ctx.textAlign = 'left';
+        for (let si = 0; si < node.word.syllables.length; si++) {
+          const s = node.word.syllables[si];
+          const sw = (sWidths[si] / sSum) * fullW;
+          const sState = computeSyllableState(s, adjustedMs);
+          if (sState.state === 'active') {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(s.text, sx, ly - sState.pulse * 2);
+            ctx.fillStyle = color;
+            ctx.fillRect(sx, ly + 4, sw, 2.4);
+          } else {
+            ctx.fillStyle = sState.state === 'past' ? color : 'rgba(226, 232, 240, 0.45)';
+            ctx.fillText(s.text, sx, ly);
+          }
+          sx += sw;
+        }
+      } else {
+        if (isActive) {
+          ctx.fillStyle = '#FFFFFF';
+        } else if (isLit || isIntro) {
+          ctx.fillStyle = syncMode === 'line' ? '#FFFFFF' : 'rgba(241, 245, 249, 0.92)';
+        } else {
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.36)';
+        }
+        ctx.fillText(node.text, node.labelX, ly);
+      }
+
+      this.clearLetterSpacing(ctx);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    ctx.restore();
+    // Silence unused parameter lint note if line.index is used later
+    void line;
+  }
+
+  /**
+   * Layout 3: Constellation Words with smooth fade-in/fade-out cross-fades,
+   * staggered star ignition, travelling comet threads & supernova shockwave rings.
+   */
   private renderConstellationWords(
     ctx: CanvasRenderingContext2D,
+    track: SongTrack,
     line: LyricLine,
+    nextLineStartMs: number | null,
     activeIndex: number,
     adjustedMs: number,
+    nowSec: number,
+    dt: number,
+    beat: number,
     family: string,
     w: number,
     h: number,
     manualScale: number
   ): void {
-    const nodes = computeConstellationPath(line, w, h, manualScale);
+    const syncMode = getSyncDisplayMode(track.syncTier);
+    const prevCachedNodes = this.cachedConstellationNodes;
+    const cKey = `${track.id}:${activeIndex}:${line.text}:${w}x${h}:${manualScale.toFixed(2)}`;
+    let nodes = this.cachedConstellationNodes;
+    if (cKey !== this.cachedConstellationKey || nodes.length === 0) {
+      this.cachedConstellationKey = cKey;
+      nodes = computeConstellationPath(line, w, h, manualScale);
+      this.cachedConstellationNodes = nodes;
+    }
     if (nodes.length === 0) return;
 
     const isIntro = activeIndex === -1;
@@ -1069,66 +1865,140 @@ export class LyricWallpaperEngine {
       }
     }
 
-    // 1. Crisp sequential constellation lines joining words in exact singing order
-    ctx.save();
-    for (let i = 1; i < nodes.length; i++) {
-      const prev = nodes[i - 1];
-      const cur = nodes[i];
-      const lit = !isIntro && i <= activeWordIdx;
-      ctx.strokeStyle = lit
-        ? this.coverTheme.glowRgba(0.75)
-        : 'rgba(186, 214, 255, 0.24)';
-      ctx.lineWidth = lit ? 1.35 : 0.9;
-      ctx.beginPath();
-      ctx.moveTo(prev.starX, prev.starY);
-      ctx.lineTo(cur.starX, cur.starY);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // 2. Plot crisp 4-point star flare + label at each word node
-    for (const node of nodes) {
-      const isActive = !isIntro && node.wordIndex === activeWordIdx;
-      const isLit = !isIntro && node.wordIndex < activeWordIdx;
-      const starColor = isActive || isLit ? this.coverTheme.softHex : 'rgba(226, 232, 240, 0.65)';
-
-      drawStarFlare(
-        ctx,
-        node.starX,
-        node.starY,
-        node.role === 'hero' ? 11 : 8,
-        starColor,
-        isActive
-      );
-
-      ctx.save();
-      ctx.textAlign = 'center';
-      this.setFont(
-        ctx,
-        family,
-        node.fontSize,
-        node.fontWeight,
-        false,
-        -node.fontSize * 0.03
-      );
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
-      ctx.shadowBlur = 6;
-      ctx.shadowOffsetX = 1.5;
-      ctx.shadowOffsetY = 2;
-      if (isActive) {
-        ctx.fillStyle = this.coverTheme.softHex;
-        ctx.globalAlpha = 1;
-      } else if (isLit || isIntro) {
-        ctx.fillStyle = '#FFFFFF';
-        ctx.globalAlpha = isIntro ? 0.76 : 0.94;
-      } else {
-        ctx.fillStyle = 'rgba(226, 232, 240, 0.36)';
-        ctx.globalAlpha = 1;
+    // Track line changes to trigger smooth fade-out of the previous constellation + fade-in of the new one
+    const lineKey = `${track.id}:${activeIndex}:${line.text}`;
+    if (lineKey !== this.constellationLineKey) {
+      if (this.lastRenderedLine && this.lastRenderedTrackId === track.id && this.lastRenderedLine !== line) {
+        this.outgoingConstellation = {
+          line: this.lastRenderedLine,
+          nodes:
+            prevCachedNodes.length === this.lastRenderedLine.words.length
+              ? prevCachedNodes
+              : computeConstellationPath(this.lastRenderedLine, w, h, manualScale),
+          exitedAt: nowSec,
+          color: this.coverTheme.softHex,
+          lastWordIdx: Math.max(0, this.constellationLastWordIdx),
+          syncMode,
+        };
+      } else if (this.lastRenderedTrackId !== track.id) {
+        this.outgoingConstellation = null;
       }
-      ctx.fillText(node.text, node.labelX, node.labelY);
-      this.clearLetterSpacing(ctx);
+      this.constellationLineKey = lineKey;
+      this.constellationEnteredAt = nowSec;
+      this.constellationLastWordIdx = -1;
+      this.constellationLastSyllKey = '';
+      this.lastRenderedLine = line;
+      this.lastRenderedTrackId = track.id;
+
+      // Subtle entrance supernova burst on the first star when a new line arrives
+      if (!isIntro && nodes[0]) {
+        this.spawnConstellationBurst(nodes[0].starX, nodes[0].starY, this.coverTheme.softHex, true);
+      }
+    }
+
+    // Fire shockwave + sparks whenever a new active word or syllable ignites
+    if (!isIntro && syncMode !== 'line') {
+      const activeNode = nodes[activeWordIdx];
+      if (activeNode) {
+        if (activeWordIdx !== this.constellationLastWordIdx) {
+          this.constellationLastWordIdx = activeWordIdx;
+          this.spawnConstellationBurst(activeNode.starX, activeNode.starY, this.coverTheme.softHex, true);
+        } else if (syncMode === 'syllable' && activeNode.word.syllables.length > 1) {
+          const si = activeNode.word.syllables.findIndex(
+            (s) => adjustedMs >= s.startMs && adjustedMs < s.endMs
+          );
+          const sKey = `${activeWordIdx}:${si}`;
+          if (si > 0 && sKey !== this.constellationLastSyllKey) {
+            this.constellationLastSyllKey = sKey;
+            this.spawnConstellationBurst(activeNode.starX, activeNode.starY, '#FFFFFF', false);
+          }
+        }
+      }
+    }
+
+    // Update & render expanding supernova shockwave rings
+    for (let i = this.constellationPulses.length - 1; i >= 0; i--) {
+      const p = this.constellationPulses[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        this.constellationPulses.splice(i, 1);
+        continue;
+      }
+      const t = p.life / p.maxLife;
+      const eased = 1 - Math.pow(1 - t, 3);
+      p.radius = 6 + (p.maxRadius - 6) * eased;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = (1 - t) * 0.72;
+      ctx.strokeStyle = p.color;
+      ctx.lineWidth = p.lineWidth * (1 - t * 0.5);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.stroke();
       ctx.restore();
     }
+
+    // Draw outgoing constellation fading gracefully out
+    if (this.outgoingConstellation) {
+      const outElapsed = nowSec - this.outgoingConstellation.exitedAt;
+      const outDur = 0.52;
+      if (outElapsed >= outDur) {
+        this.outgoingConstellation = null;
+      } else {
+        const outT = easeInOutCubic(outElapsed / outDur);
+        this.drawConstellationSnapshot(
+          ctx,
+          this.outgoingConstellation.nodes,
+          this.outgoingConstellation.line,
+          this.outgoingConstellation.syncMode,
+          family,
+          adjustedMs,
+          nowSec,
+          beat,
+          this.outgoingConstellation.color,
+          1 - outT,
+          -outT * 18,
+          1 + outT * 0.048,
+          1,
+          2,
+          true,
+          false,
+          this.outgoingConstellation.lastWordIdx,
+          w,
+          h
+        );
+      }
+    }
+
+    // Draw incoming / active constellation with smooth fade-in, hold, and fade-out envelope
+    const elapsedInLineSec = Math.max(0, nowSec - this.constellationEnteredAt);
+    const env = computeConstellationEnvelope(
+      elapsedInLineSec,
+      line.endMs,
+      nextLineStartMs,
+      adjustedMs
+    );
+    this.drawConstellationSnapshot(
+      ctx,
+      nodes,
+      line,
+      syncMode,
+      family,
+      adjustedMs,
+      nowSec,
+      beat,
+      this.coverTheme.softHex,
+      isIntro ? Math.min(0.88, env.alpha) : env.alpha,
+      env.driftY,
+      env.scale,
+      env.threadProgress,
+      elapsedInLineSec,
+      false,
+      isIntro,
+      activeWordIdx,
+      w,
+      h
+    );
   }
 
   public renderFrame(
@@ -1166,13 +2036,27 @@ export class LyricWallpaperEngine {
     }
 
     const bpm = settings.bpmOverride ?? track?.mood.bpm ?? 98;
+    const adjustedMsForAudio = track ? currentMs - settings.audioOffsetMs : currentMs;
+    let activeVocalEnergy = 0;
+    let cachedActiveIdx = -1;
+    if (track && track.lines.length > 0) {
+      cachedActiveIdx = findActiveLineState(track.lines, adjustedMsForAudio).activeIndex;
+      if (cachedActiveIdx >= 0) {
+        const ln = track.lines[cachedActiveIdx];
+        const lState = computeLineState(ln, adjustedMsForAudio);
+        activeVocalEnergy = lState.state === 'active' ? (0.42 + ln.energy * 0.48 + lState.pulse * 0.25) : 0.14;
+      }
+    }
+
     const audio = beatEngine.sample(
       nowSec,
       dt,
       bpm,
       isPlaying,
       track?.mood.energy ?? 0.48,
-      settings.reactiveStrength
+      settings.reactiveStrength,
+      currentMs / 1000,
+      activeVocalEnergy
     );
 
     if (
@@ -1236,12 +2120,15 @@ export class LyricWallpaperEngine {
     // 2. Active lyric timing (when a track is loaded)
     let frontier = { hasFrontier: false, fx: w * 0.5, fy: h * 0.5, lh: 60 };
     if (track) {
-      const adjustedMs = currentMs - settings.audioOffsetMs;
-      const { activeIndex } = findActiveLineState(track.lines, adjustedMs);
+      const adjustedMs = adjustedMsForAudio;
+      const activeIndex = cachedActiveIdx;
       const activeLine = activeIndex >= 0 ? track.lines[activeIndex] : track.lines[0];
+      const nextLineStartMs =
+        activeIndex >= 0 && activeIndex + 1 < track.lines.length
+          ? track.lines[activeIndex + 1].startMs
+          : null;
 
       if (activeIndex !== this.lastLineIndex) {
-        this.lastLineIndex = activeIndex;
         for (const p of this.particles) {
           if (p.kind === 'flame' || p.kind === 'droplet' || p.kind === 'starburst') {
             p.life = Math.max(p.life, p.maxLife * 0.72);
@@ -1254,6 +2141,7 @@ export class LyricWallpaperEngine {
       // 3. Render Selected Signature Layout
       if (activeLine) {
         if (settings.layout === 'aura') {
+          this.outgoingConstellation = null;
           this.renderAuraSplit(
             ctx,
             track,
@@ -1269,15 +2157,21 @@ export class LyricWallpaperEngine {
         } else if (settings.layout === 'stars') {
           this.renderConstellationWords(
             ctx,
+            track,
             activeLine,
+            nextLineStartMs,
             activeIndex,
             adjustedMs,
+            nowSec,
+            dt,
+            audio.beat,
             family,
             w,
             h,
             settings.manualWordScale
           );
         } else if (settings.layout === 'lens') {
+          this.outgoingConstellation = null;
           const res = this.renderSquarePoster(
             ctx,
             track,
@@ -1312,9 +2206,13 @@ export class LyricWallpaperEngine {
           frontier = { hasFrontier: res.hasFrontier, fx: res.fx, fy: res.fy, lh: res.lh };
         }
       }
+      this.lastLineIndex = activeIndex;
     } else if (settings.layout === 'lens') {
       // Keep the subtle optical vignette active during Live Bridge standby
+      this.outgoingConstellation = null;
       this.renderLensOptics(ctx, w, h, dt, null);
+    } else {
+      this.outgoingConstellation = null;
     }
 
     // 4. Restrained atmospheric frontier particles (trailing off sung syllables)

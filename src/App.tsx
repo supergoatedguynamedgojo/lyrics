@@ -4,36 +4,31 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import gsap from 'gsap';
-import { Minimize2, Loader2, Eye, EyeOff } from 'lucide-react';
+import { Settings, Loader2 } from 'lucide-react';
 import type {
   AudioSourceMode,
   LiveBridgeCommandAction,
   LiveBridgePayload,
   LiveBridgePresence,
-  SearchResultItem,
   SongTrack,
   VisualMode,
   VisualSettings,
 } from './types/lyrics';
-import { DEMO_TRACKS, enrichTrack } from './utils/demoTracks';
+import { enrichTrack } from './utils/demoTracks';
 import { parseBestLyrics } from './utils/lyricsParser';
 import { resolveTrackFromResponse } from './utils/rawLyricsToTrack';
 import { MODE_MAP } from './utils/moods';
 import { deriveThemeFromTitle, type CoverTheme } from './utils/coverPalette';
 import { BeatEngine } from './audio/beatEngine';
 import { WallpaperCanvas } from './components/WallpaperCanvas';
-import { TopBar } from './components/TopBar';
-import { SearchBar } from './components/SearchBar';
-import { EffectsDrawer } from './components/EffectsDrawer';
-import { LyricsDrawer } from './components/LyricsDrawer';
 import { PlaybackDock } from './components/PlaybackDock';
 import { SongRevealOverlay } from './components/SongRevealOverlay';
-import { LiveBridgePage } from './pages/LiveBridgePage';
+import { SettingsDrawer, type SettingsTab } from './components/SettingsDrawer';
+import { useLiveBridgeSocket } from './pages/LiveBridgePage';
 
 const DEFAULT_SETTINGS: VisualSettings = {
   mode: 'inferno',
-  layout: 'square',
+  layout: 'lens',
   fontStyle: 'inter-tight',
   wipeIntensity: 1.0,
   particleDensity: 0.95,
@@ -52,14 +47,7 @@ const DEFAULT_SETTINGS: VisualSettings = {
   hidePlayerInWallpaper: true,
 };
 
-function getRouteFromPath(): 'studio' | 'live' {
-  if (typeof window === 'undefined') return 'studio';
-  return window.location.pathname.startsWith('/live') ? 'live' : 'studio';
-}
-
 export default function App() {
-  const [route, setRoute] = useState<'studio' | 'live'>(getRouteFromPath);
-  const [studioTrack, setStudioTrack] = useState<SongTrack>(DEMO_TRACKS[0]);
   const [liveTrack, setLiveTrack] = useState<SongTrack | null>(null);
   const [livePayload, setLivePayload] = useState<LiveBridgePayload | null>(null);
   const [livePresence, setLivePresence] = useState<LiveBridgePresence>({
@@ -67,17 +55,11 @@ export default function App() {
     bridgeCount: 0,
     viewerCount: 1,
   });
-  const [settings, setSettings] = useState<VisualSettings>(() => ({
-    ...DEFAULT_SETTINGS,
-    layout: getRouteFromPath() === 'live' ? 'lens' : DEFAULT_SETTINGS.layout,
-  }));
-  const [isPlaying, setIsPlaying] = useState(() => getRouteFromPath() !== 'live');
+  const [settings, setSettings] = useState<VisualSettings>(DEFAULT_SETTINGS);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
-  const [effectsOpen, setEffectsOpen] = useState(false);
-  const [lyricsOpen, setLyricsOpen] = useState(false);
-  const [livePanelOpen, setLivePanelOpen] = useState(false);
-  const [wallpaperMode, setWallpaperMode] = useState(false);
-  const [loadingTrack, setLoadingTrack] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('bridge');
   const [toastError, setToastError] = useState<string | null>(null);
 
   const [audioMode, setAudioMode] = useState<AudioSourceMode>('pulse');
@@ -86,19 +68,15 @@ export default function App() {
   const [aiError, setAiError] = useState<string | null>(null);
 
   const [coverTheme, setCoverTheme] = useState<CoverTheme>(() =>
-    deriveThemeFromTitle(
-      getRouteFromPath() === 'live' ? 'Lyricframe' : DEMO_TRACKS[0].title,
-      getRouteFromPath() === 'live' ? 'Live Standby' : DEMO_TRACKS[0].artist,
-      DEFAULT_SETTINGS.mode
-    )
+    deriveThemeFromTitle('Lyricframe', 'Live Standby', DEFAULT_SETTINGS.mode)
   );
   const [revealKey, setRevealKey] = useState(0);
   const [modeFlashKey, setModeFlashKey] = useState(0);
 
-  const track: SongTrack | null = route === 'live' ? liveTrack : studioTrack;
+  const track = liveTrack;
 
   const appRef = useRef<HTMLDivElement | null>(null);
-  const timeRef = useRef<number>(getRouteFromPath() === 'live' ? 0 : 1500);
+  const timeRef = useRef<number>(0);
   const lastServerPosRef = useRef<number>(-1);
   const lastServerTrackKeyRef = useRef<string>('');
   const liveCommandRef = useRef<((action: LiveBridgeCommandAction, positionMs?: number) => void) | null>(null);
@@ -107,19 +85,6 @@ export default function App() {
     beatEngineRef.current = new BeatEngine();
   }
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    const onPop = () => {
-      const next = getRouteFromPath();
-      setRoute(next);
-      if (next === 'live') {
-        setSettings((prev) => (prev.layout === 'lens' ? prev : { ...prev, layout: 'lens' }));
-      }
-    };
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -134,27 +99,6 @@ export default function App() {
     root.setProperty('--lf-accent-rgb', coverTheme.rgb.join(', '));
   }, [coverTheme]);
 
-  // GSAP staggered entrance for studio chrome on first paint
-  useEffect(() => {
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || !appRef.current) return;
-    const ctx = gsap.context(() => {
-      gsap.fromTo(
-        '.lf-boot',
-        { y: -12, opacity: 0 },
-        {
-          y: 0,
-          opacity: 1,
-          duration: 0.72,
-          ease: 'expo.out',
-          stagger: 0.07,
-          clearProps: 'transform,opacity',
-        }
-      );
-    }, appRef);
-    return () => ctx.revert();
-  }, []);
-
   // Auto-hide toast errors after 5s
   useEffect(() => {
     if (!toastError) return;
@@ -162,22 +106,9 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastError]);
 
-  const navigate = useCallback((next: 'studio' | 'live') => {
-    const path = next === 'live' ? '/live' : '/';
-    if (window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
-    }
-    setRoute(next);
-    if (next === 'live') {
-      setSettings((prev) => (prev.layout === 'lens' ? prev : { ...prev, layout: 'lens' }));
-    }
-    setEffectsOpen(false);
-    setLyricsOpen(false);
-  }, []);
-
   const applyTrack = useCallback(
     (nextTrack: SongTrack, startMs = 0, playNow = true) => {
-      setStudioTrack(nextTrack);
+      setLiveTrack(nextTrack);
       setRevealKey((k) => k + 1);
       timeRef.current = startMs;
       setCurrentMs(startMs);
@@ -197,7 +128,6 @@ export default function App() {
           };
         });
       }
-      // Pause any previous audio element if switching songs
       if (audioElRef.current) {
         audioElRef.current.pause();
         if (audioMode === 'preview' && nextTrack.previewUrl) {
@@ -213,64 +143,53 @@ export default function App() {
     [audioMode, settings.autoMoodSync]
   );
 
-  const handleSeek = useCallback((ms: number) => {
-    if (!track) return;
-    const clamped = Math.max(0, Math.min(track.durationMs, ms));
-    timeRef.current = clamped;
-    setCurrentMs(clamped);
-    if (route === 'live') {
-      liveCommandRef.current?.('seek', clamped);
-      return;
-    }
-    if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
-      try {
-        audioElRef.current.currentTime = Math.min(
-          audioElRef.current.duration || clamped / 1000,
-          clamped / 1000
-        );
-      } catch {
-        // ignore seek bounds
+  const handleSeek = useCallback(
+    (ms: number) => {
+      if (!track) return;
+      const clamped = Math.max(0, Math.min(track.durationMs, ms));
+      timeRef.current = clamped;
+      setCurrentMs(clamped);
+      if (audioMode === 'file' || audioMode === 'preview') {
+        if (audioElRef.current) {
+          try {
+            audioElRef.current.currentTime = Math.min(
+              audioElRef.current.duration || clamped / 1000,
+              clamped / 1000
+            );
+          } catch {
+            // ignore seek bounds
+          }
+        }
+        return;
       }
-    }
-  }, [audioMode, route, track]);
+      liveCommandRef.current?.('seek', clamped);
+    },
+    [audioMode, track]
+  );
 
   const handleTogglePlay = useCallback(() => {
-    if (route === 'live') {
-      setIsPlaying((prev) => {
-        const next = !prev;
-        liveCommandRef.current?.(next ? 'play' : 'pause');
-        return next;
-      });
-      return;
-    }
     setIsPlaying((prev) => {
       const next = !prev;
-      if (audioElRef.current && (audioMode === 'preview' || audioMode === 'file')) {
-        if (next) void audioElRef.current.play().catch(() => {});
-        else audioElRef.current.pause();
+      if (audioMode === 'file' || audioMode === 'preview') {
+        if (audioElRef.current) {
+          if (next) void audioElRef.current.play().catch(() => {});
+          else audioElRef.current.pause();
+        }
+      } else {
+        liveCommandRef.current?.(next ? 'play' : 'pause');
       }
       return next;
     });
-  }, [audioMode, route]);
+  }, [audioMode]);
 
   const handleJumpPeak = useCallback(() => {
     const peak = track?.highlights[0];
     if (peak) handleSeek(peak.startMs);
   }, [handleSeek, track]);
 
-  const handleCycleDemo = useCallback(
-    (delta: number) => {
-      if (route === 'live') {
-        liveCommandRef.current?.(delta < 0 ? 'previous' : 'next');
-        return;
-      }
-      const idx = DEMO_TRACKS.findIndex((d) => d.id === studioTrack.id);
-      const nextIdx =
-        idx === -1 ? 0 : (idx + delta + DEMO_TRACKS.length) % DEMO_TRACKS.length;
-      applyTrack(DEMO_TRACKS[nextIdx], 0, true);
-    },
-    [applyTrack, route, studioTrack.id]
-  );
+  const handleSkipTrack = useCallback((delta: number) => {
+    liveCommandRef.current?.(delta < 0 ? 'previous' : 'next');
+  }, []);
 
   const handleSelectMode = useCallback((mode: VisualMode) => {
     const meta = MODE_MAP[mode];
@@ -282,46 +201,13 @@ export default function App() {
     });
   }, []);
 
-  const handleSearchSelect = useCallback(
-    async (item: SearchResultItem) => {
-      setLoadingTrack(true);
-      setToastError(null);
-      try {
-        const res = await fetch('/api/lyrics/fetch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: item.title,
-            artist: item.artist,
-            album: item.album,
-            durationMs: item.durationMs,
-            lrclibId: item.lrclibId,
-            neteaseId: item.neteaseId,
-            artworkUrl: item.artworkUrl,
-            previewUrl: item.previewUrl,
-          }),
-        });
-        const data = await res.json();
-        const resolved = res.ok ? resolveTrackFromResponse(data) : null;
-        if (!res.ok || !resolved) {
-          setToastError(data?.error || 'Could not load lyrics for that song.');
-          return;
-        }
-        applyTrack(resolved, 0, true);
-      } catch {
-        setToastError('Network error while loading lyrics.');
-      } finally {
-        setLoadingTrack(false);
-      }
-    },
-    [applyTrack]
-  );
-
   const handleImportCustomLyrics = useCallback(
     (title: string, artist: string, raw: string) => {
+      const looksLikeYaml = /^\s*lines\s*:/m.test(raw) && /^\s*-\s+/m.test(raw);
       const parsed = parseBestLyrics(
         {
           yrc: /^\[\d+,\d+\]\(\d+,\d+,\d+\)/m.test(raw) ? raw : null,
+          lyricsfile: looksLikeYaml ? raw : null,
           enhancedLrc: /<\d{1,2}:\d{2}/.test(raw) ? raw : null,
           lrc: /^\[\d{1,2}:\d{2}/m.test(raw) ? raw : null,
           plain: raw,
@@ -338,11 +224,13 @@ export default function App() {
         artist,
         durationMs: parsed.durationMs,
         source:
-          parsed.syncTier === 'syllable'
-            ? 'Custom ELRC/YRC'
-            : parsed.syncTier === 'line'
-              ? 'Custom LRC'
-              : 'Custom Text',
+          looksLikeYaml
+            ? 'Lyricsfile YAML'
+            : parsed.syncTier === 'syllable' || parsed.syncTier === 'word'
+              ? 'Custom ELRC/YRC'
+              : parsed.syncTier === 'line'
+                ? 'Custom LRC'
+                : 'Custom Text',
         syncTier: parsed.syncTier,
         isEstimatedTiming: parsed.isEstimatedTiming,
         lines: parsed.lines,
@@ -466,27 +354,17 @@ export default function App() {
         };
       });
 
-      if (route === 'live') {
-        setLiveTrack((prev) =>
-          prev
-            ? {
-                ...prev,
-                mood: nextMood,
-                highlights: aiHighlights,
-                lines: updatedLines,
-                aiAnalyzed: true,
-              }
-            : prev
-        );
-      } else {
-        setStudioTrack((prev) => ({
-          ...prev,
-          mood: nextMood,
-          highlights: aiHighlights,
-          lines: updatedLines,
-          aiAnalyzed: true,
-        }));
-      }
+      setLiveTrack((prev) =>
+        prev
+          ? {
+              ...prev,
+              mood: nextMood,
+              highlights: aiHighlights,
+              lines: updatedLines,
+              aiAnalyzed: true,
+            }
+          : prev
+      );
       const meta = MODE_MAP[nextMood.mode as VisualMode] ?? MODE_MAP.inferno;
       setModeFlashKey((k) => k + 1);
       setSettings((prev) => ({
@@ -500,7 +378,7 @@ export default function App() {
     } finally {
       setAnalyzingAi(false);
     }
-  }, [route, track]);
+  }, [track]);
 
   const handleLiveStateReceived = useCallback((payload: LiveBridgePayload) => {
     setLivePayload(payload);
@@ -537,8 +415,7 @@ export default function App() {
             timeRef.current = pos;
             setCurrentMs(pos);
           } else if (drift > 12) {
-            const nudged = timeRef.current + (pos - timeRef.current) * 0.45;
-            timeRef.current = nudged;
+            timeRef.current = timeRef.current + (pos - timeRef.current) * 0.45;
           }
         }
         setIsPlaying(playNow);
@@ -575,8 +452,7 @@ export default function App() {
         timeRef.current = pos;
         setCurrentMs(pos);
       } else if (drift > 12) {
-        const nudged = timeRef.current + (pos - timeRef.current) * 0.45;
-        timeRef.current = nudged;
+        timeRef.current = timeRef.current + (pos - timeRef.current) * 0.45;
       }
     }
     setIsPlaying(playNow);
@@ -589,6 +465,13 @@ export default function App() {
     []
   );
 
+  const { connState } = useLiveBridgeSocket({
+    onStateReceived: handleLiveStateReceived,
+    onPositionSync: handleLivePositionSync,
+    onPresenceChange: setLivePresence,
+    onRegisterCommandSender: handleRegisterCommandSender,
+  });
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -598,22 +481,8 @@ export default function App() {
         target?.tagName === 'TEXTAREA' ||
         target?.isContentEditable;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setWallpaperMode(false);
-        searchInputRef.current?.focus();
-        return;
-      }
-
       if (e.key === 'Escape') {
-        if (wallpaperMode) {
-          setWallpaperMode(false);
-          if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-        } else {
-          setEffectsOpen(false);
-          setLyricsOpen(false);
-          setLivePanelOpen(false);
-        }
+        setSettingsOpen(false);
         return;
       }
 
@@ -622,8 +491,6 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
-      } else if (e.key.toLowerCase() === 'f') {
-        setWallpaperMode((prev) => !prev);
       } else if (e.key.toLowerCase() === 'h') {
         setSettings((prev) => ({
           ...prev,
@@ -635,32 +502,17 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleJumpPeak, handleTogglePlay, wallpaperMode]);
-
-  const enterWallpaper = () => {
-    setWallpaperMode(true);
-    setEffectsOpen(false);
-    setLyricsOpen(false);
-    setLivePanelOpen(false);
-    if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-      void document.documentElement.requestFullscreen().catch(() => {});
-    }
-  };
-
-  const exitWallpaper = () => {
-    setWallpaperMode(false);
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    }
-  };
+  }, [handleJumpPeak, handleTogglePlay]);
 
   const bpmDisplay = settings.bpmOverride ?? track?.mood.bpm ?? 98;
+  const isFetching = livePayload?.status === 'fetching' && Boolean(livePayload.title);
+  const fetchError = livePayload?.status === 'error' ? livePayload.error : null;
 
   return (
     <div
       ref={appRef}
       className="relative w-screen h-screen overflow-hidden bg-[#03050C] text-[#F8FAFC]"
-      data-route={route}
+      data-route="live"
       data-mode={settings.mode}
       data-layout={settings.layout}
       data-playing={String(Boolean(track) && isPlaying)}
@@ -677,7 +529,7 @@ export default function App() {
         }}
       />
 
-      {/* Full-bleed Live Wallpaper Canvas */}
+      {/* Full-bleed Live Wallpaper Canvas (starts in Lens + Wallpaper Mode) */}
       <div className="fixed inset-0 z-0">
         <WallpaperCanvas
           track={track}
@@ -687,7 +539,7 @@ export default function App() {
           beatEngine={beatEngineRef.current!}
           onBeatTick={setCurrentMs}
           onCoverThemeChange={setCoverTheme}
-          hidePlayer={wallpaperMode && settings.hidePlayerInWallpaper}
+          hidePlayer={settings.hidePlayerInWallpaper}
         />
       </div>
 
@@ -699,207 +551,125 @@ export default function App() {
         modeFlashKey={modeFlashKey}
       />
 
-      {/* Wallpaper Mode discreet hover controls (Hide/Show Player + Exit) */}
-      {wallpaperMode && (
-        <>
-          <div className="fixed top-4 right-4 z-50 flex items-center gap-2 opacity-25 hover:opacity-100 focus-within:opacity-100 transition-opacity">
-            <button
-              type="button"
-              onClick={() =>
-                setSettings((prev) => ({
-                  ...prev,
-                  hidePlayerInWallpaper: !prev.hidePlayerInWallpaper,
-                }))
-              }
-              aria-label={
-                settings.hidePlayerInWallpaper
-                  ? 'Show player in wallpaper mode'
-                  : 'Hide player in wallpaper mode'
-              }
-              title="Toggle player (H)"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white hover:bg-[#040916]/90 transition-colors"
-            >
-              {settings.hidePlayerInWallpaper ? <Eye size={13} /> : <EyeOff size={13} />}
-              <span>{settings.hidePlayerInWallpaper ? 'Show Player' : 'Hide Player'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={exitWallpaper}
-              aria-label="Exit wallpaper mode"
-              title="Exit wallpaper mode (Esc)"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040916]/65 backdrop-blur-md border border-white/15 text-xs text-white hover:bg-[#040916]/90 transition-colors"
-            >
-              <Minimize2 size={13} />
-              <span>Exit</span>
-            </button>
+      {/* Quiet minimal standby text when no live track has arrived yet */}
+      {!track && !settingsOpen && (
+        <div className="fixed inset-0 z-10 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
+          <div className="max-w-md space-y-2.5">
+            {isFetching ? (
+              <>
+                <Loader2
+                  size={20}
+                  className="mx-auto animate-spin"
+                  style={{ color: 'var(--lf-accent)' }}
+                />
+                <h2 className="text-xl md:text-2xl font-semibold tracking-tight text-white">
+                  {livePayload?.title}
+                </h2>
+                <p className="text-xs text-slate-300/75">
+                  {livePayload?.artist ? `${livePayload.artist} · ` : ''}Fetching synced lyrics...
+                </p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-xl md:text-2xl font-semibold tracking-tight text-white/88">
+                  Waiting for live track
+                </h2>
+                <p className="text-xs text-slate-300/65 leading-relaxed">
+                  {fetchError
+                    ? fetchError
+                    : livePresence.bridgeConnected
+                      ? 'Bridge connected. Start playing a song.'
+                      : 'Open settings to connect the Live Bridge.'}
+                </p>
+              </>
+            )}
           </div>
-
-          {!settings.hidePlayerInWallpaper && (
-            <PlaybackDock
-              track={track}
-              currentMs={currentMs}
-              isPlaying={isPlaying}
-              activeMode={settings.mode}
-              activeLayout={settings.layout}
-              bpm={bpmDisplay}
-              isLiveMode={route === 'live'}
-              bridgeConnected={livePresence.bridgeConnected}
-              onTogglePlay={handleTogglePlay}
-              onSeek={handleSeek}
-              onPrevTrack={() => handleCycleDemo(-1)}
-              onNextTrack={() => handleCycleDemo(1)}
-              onJumpPeak={handleJumpPeak}
-              onSelectMode={handleSelectMode}
-              onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
-              onOpenLyrics={() => {
-                if (!track) return;
-                setWallpaperMode(false);
-                setLyricsOpen(true);
-                setEffectsOpen(false);
-              }}
-            />
-          )}
-        </>
+        </div>
       )}
 
-      {/* Standard Studio & Live Chrome */}
-      {!wallpaperMode && (
-        <>
-          <TopBar
-            route={route}
-            onNavigate={navigate}
-            effectsOpen={effectsOpen}
-            lyricsOpen={lyricsOpen}
-            onToggleEffects={() => {
-              setEffectsOpen((o) => !o);
-              setLyricsOpen(false);
-            }}
-            onToggleLyrics={() => {
-              setLyricsOpen((o) => !o);
-              setEffectsOpen(false);
-            }}
-            onEnterWallpaper={enterWallpaper}
-          />
+      {/* Only the Settings icon shown at the top */}
+      <button
+        type="button"
+        onClick={() => setSettingsOpen((o) => !o)}
+        aria-label={settingsOpen ? 'Close settings' : 'Open settings'}
+        aria-expanded={settingsOpen}
+        title="Settings"
+        className={`fixed top-4 right-4 z-[60] p-2.5 rounded-xl backdrop-blur-md border transition-all ${
+          settingsOpen
+            ? 'bg-white text-[#040916] border-white opacity-100'
+            : 'bg-[#040916]/55 hover:bg-[#040916]/85 text-white border-white/15 opacity-55 hover:opacity-100 focus-visible:opacity-100'
+        }`}
+      >
+        <Settings size={17} />
+      </button>
 
-          {route === 'studio' && (
-            <div className="lf-boot fixed top-16 left-5 right-5 z-20 flex flex-wrap items-center justify-between gap-3 pointer-events-none">
-              <div className="pointer-events-auto w-full max-w-md">
-                <SearchBar
-                  onSelectSong={handleSearchSelect}
-                  loadingTrack={loadingTrack}
-                  inputRef={searchInputRef}
-                />
-              </div>
-              <div className="hidden md:flex items-center gap-2 text-xs text-slate-200/95 px-3 py-1.5 rounded-lg bg-[#040916]/55 backdrop-blur-md border border-white/10">
-                <span
-                  className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{ backgroundColor: 'var(--lf-accent)' }}
-                  aria-hidden="true"
-                />
-                <span>{MODE_MAP[settings.mode].moodName}</span>
-                <span aria-hidden="true" className="text-slate-400">·</span>
-                <span>{MODE_MAP[settings.mode].wipeStyle}</span>
-                {track?.aiAnalyzed && (
-                  <>
-                    <span aria-hidden="true" className="text-slate-400">·</span>
-                    <span style={{ color: coverTheme.softHex }}>AI tuned</span>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
+      {/* Optional Playback Dock (hidden by default in wallpaper mode, toggle in Settings or press H) */}
+      {!settings.hidePlayerInWallpaper && (
+        <PlaybackDock
+          track={track}
+          currentMs={currentMs}
+          isPlaying={isPlaying}
+          activeMode={settings.mode}
+          activeLayout={settings.layout}
+          bpm={bpmDisplay}
+          isLiveMode
+          bridgeConnected={livePresence.bridgeConnected}
+          onTogglePlay={handleTogglePlay}
+          onSeek={handleSeek}
+          onPrevTrack={() => handleSkipTrack(-1)}
+          onNextTrack={() => handleSkipTrack(1)}
+          onJumpPeak={handleJumpPeak}
+          onSelectMode={handleSelectMode}
+          onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
+          onOpenLyrics={() => {
+            setSettingsTab('lyrics');
+            setSettingsOpen(true);
+          }}
+        />
+      )}
 
-          {route === 'live' && (
-            <LiveBridgePage
-              onStateReceived={handleLiveStateReceived}
-              onPositionSync={handleLivePositionSync}
-              onPresenceChange={setLivePresence}
-              onRegisterCommandSender={handleRegisterCommandSender}
-              currentTrack={liveTrack}
-              livePayload={livePayload}
-              activeMode={settings.mode}
-              onSelectMode={handleSelectMode}
-              panelOpen={livePanelOpen}
-              onTogglePanel={setLivePanelOpen}
-              wallpaperMode={wallpaperMode}
-            />
-          )}
+      {toastError && (
+        <div
+          role="alert"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-rose-950/90 backdrop-blur-xl border border-rose-400/30 text-xs text-rose-100 shadow-xl"
+        >
+          {toastError}
+        </div>
+      )}
 
-          {loadingTrack && (
-            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-xl bg-[#040916]/85 backdrop-blur-xl border border-white/15 text-xs text-white shadow-2xl">
-              <Loader2 size={14} className="animate-spin" style={{ color: 'var(--lf-accent)' }} />
-              <span>Fetching best syllable &amp; synced lyrics...</span>
-            </div>
-          )}
-
-          {toastError && (
-            <div
-              role="alert"
-              className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-rose-950/90 backdrop-blur-xl border border-rose-400/30 text-xs text-rose-100 shadow-xl"
-            >
-              {toastError}
-            </div>
-          )}
-
-          <EffectsDrawer
-            open={effectsOpen}
-            onClose={() => setEffectsOpen(false)}
-            settings={settings}
-            onChange={(patch) =>
-              setSettings((prev) => {
-                if (patch.mode && patch.mode !== prev.mode) {
-                  setModeFlashKey((k) => k + 1);
-                }
-                return { ...prev, ...patch };
-              })
+      {/* Unified Settings Drawer: Bridge + Effects + Lyrics + Socket Status */}
+      <SettingsDrawer
+        open={settingsOpen}
+        activeTab={settingsTab}
+        onTabChange={setSettingsTab}
+        onClose={() => setSettingsOpen(false)}
+        connState={connState}
+        presence={livePresence}
+        currentTrack={liveTrack}
+        livePayload={livePayload}
+        settings={settings}
+        onChangeSettings={(patch) =>
+          setSettings((prev) => {
+            if (patch.mode && patch.mode !== prev.mode) {
+              setModeFlashKey((k) => k + 1);
             }
-            audioMode={audioMode}
-            onAudioModeChange={handleAudioModeChange}
-            onUploadAudio={handleUploadAudio}
-            hasPreviewUrl={Boolean(track?.previewUrl)}
-            audioError={audioError}
-            analyzingAi={analyzingAi}
-            aiError={aiError}
-            onAnalyzeWithAi={() => void handleAnalyzeWithAi()}
-            detectedBpm={track?.mood.bpm ?? 98}
-          />
-
-          {track && (
-            <LyricsDrawer
-              open={lyricsOpen}
-              onClose={() => setLyricsOpen(false)}
-              track={track}
-              currentMs={currentMs}
-              onSeek={handleSeek}
-              onSelectTrack={(t) => applyTrack(t, 0, true)}
-              onImportCustomLyrics={handleImportCustomLyrics}
-            />
-          )}
-
-          <PlaybackDock
-            track={track}
-            currentMs={currentMs}
-            isPlaying={isPlaying}
-            activeMode={settings.mode}
-            activeLayout={settings.layout}
-            bpm={bpmDisplay}
-            isLiveMode={route === 'live'}
-            bridgeConnected={livePresence.bridgeConnected}
-            onTogglePlay={handleTogglePlay}
-            onSeek={handleSeek}
-            onPrevTrack={() => handleCycleDemo(-1)}
-            onNextTrack={() => handleCycleDemo(1)}
-            onJumpPeak={handleJumpPeak}
-            onSelectMode={handleSelectMode}
-            onSelectLayout={(layout) => setSettings((prev) => ({ ...prev, layout }))}
-            onOpenLyrics={() => {
-              if (!track) return;
-              setLyricsOpen(true);
-              setEffectsOpen(false);
-            }}
-          />
-        </>
-      )}
+            return { ...prev, ...patch };
+          })
+        }
+        audioMode={audioMode}
+        onAudioModeChange={handleAudioModeChange}
+        onUploadAudio={handleUploadAudio}
+        hasPreviewUrl={Boolean(track?.previewUrl)}
+        audioError={audioError}
+        analyzingAi={analyzingAi}
+        aiError={aiError}
+        onAnalyzeWithAi={() => void handleAnalyzeWithAi()}
+        detectedBpm={track?.mood.bpm ?? 98}
+        currentMs={currentMs}
+        onSeek={handleSeek}
+        onSelectTrack={(t) => applyTrack(t, 0, true)}
+        onImportCustomLyrics={handleImportCustomLyrics}
+      />
     </div>
   );
 }

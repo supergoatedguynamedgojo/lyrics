@@ -23,20 +23,61 @@ pub fn build_http_agent() -> ureq::Agent {
         .build()
 }
 
-fn fetch_json(agent: &ureq::Agent, url: &str, referer: Option<&str>, ua: &str) -> Option<Value> {
+fn parse_retry_after_ms(header: Option<&str>) -> u64 {
+    let Some(raw) = header.map(str::trim) else {
+        return 1000;
+    };
+    if let Ok(secs) = raw.parse::<u64>() {
+        return (secs * 1000).clamp(200, 4000);
+    }
+    1000
+}
+
+fn fetch_json_inner(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: Option<&str>,
+    ua: &str,
+    is_lrclib: bool,
+    retries_left: u8,
+) -> Option<Value> {
     let mut req = agent
         .get(url)
         .set("User-Agent", ua)
         .set("Accept", "application/json");
+    if is_lrclib {
+        req = req
+            .set("X-User-Agent", ua)
+            .set("Lrclib-Client", ua);
+    }
     if let Some(ref_url) = referer {
         req = req.set("Referer", ref_url);
     }
-    let resp = req.call().ok()?;
-    if resp.status() < 200 || resp.status() >= 300 {
-        return None;
+    match req.call() {
+        Ok(resp) => {
+            let status = resp.status();
+            if status < 200 || status >= 300 {
+                return None;
+            }
+            let ct = resp.content_type().to_lowercase();
+            if !ct.is_empty() && !ct.contains("json") {
+                return None;
+            }
+            let text = resp.into_string().ok()?;
+            serde_json::from_str(&text).ok()
+        }
+        Err(ureq::Error::Status(code, resp)) if (code == 429 || code == 503) && retries_left > 0 => {
+            let wait_ms = parse_retry_after_ms(resp.header("Retry-After"));
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            fetch_json_inner(agent, url, referer, ua, is_lrclib, retries_left - 1)
+        }
+        Err(_) => None,
     }
-    let text = resp.into_string().ok()?;
-    serde_json::from_str(&text).ok()
+}
+
+fn fetch_json(agent: &ureq::Agent, url: &str, referer: Option<&str>, ua: &str) -> Option<Value> {
+    let is_lrclib = url.starts_with("https://lrclib.net/");
+    fetch_json_inner(agent, url, referer, ua, is_lrclib, 1)
 }
 
 fn norm_key(title: &str, artist: &str) -> String {
@@ -102,6 +143,17 @@ fn search_itunes(agent: &ureq::Agent, query: &str) -> Vec<Value> {
 
 fn search_lrclib(agent: &ureq::Agent, query: &str) -> Vec<Value> {
     let qs = query_encode(&[("q", query)]);
+    let v2_url = format!("https://lrclib.net/api/v2/search?{qs}");
+    if let Some(v2_val) = fetch_json(agent, &v2_url, None, DEFAULT_UA) {
+        let items = v2_val
+            .as_array()
+            .cloned()
+            .or_else(|| v2_val.get("results").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        if !items.is_empty() {
+            return items;
+        }
+    }
     let url = format!("https://lrclib.net/api/search?{qs}");
     fetch_json(agent, &url, None, DEFAULT_UA)
         .and_then(|v| v.as_array().cloned())
@@ -121,7 +173,10 @@ fn search_netease(agent: &ureq::Agent, query: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn fetch_netease_lyrics(agent: &ureq::Agent, song_id: u64) -> (Option<String>, Option<String>) {
+fn fetch_netease_lyrics(
+    agent: &ureq::Agent,
+    song_id: u64,
+) -> (Option<String>, Option<String>, Option<String>) {
     let url = format!(
         "https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1&yv=1"
     );
@@ -132,15 +187,21 @@ fn fetch_netease_lyrics(agent: &ureq::Agent, song_id: u64) -> (Option<String>, O
             .and_then(Value::as_str)
             .map(str::to_string)
             .filter(|s| !s.trim().is_empty());
+        let klyric = data
+            .get("klyric")
+            .and_then(|o| o.get("lyric"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty());
         let lrc = data
             .get("lrc")
             .and_then(|o| o.get("lyric"))
             .and_then(Value::as_str)
             .map(str::to_string)
             .filter(|s| !s.trim().is_empty());
-        return (yrc, lrc);
+        return (yrc, klyric, lrc);
     }
-    (None, None)
+    (None, None, None)
 }
 
 fn fetch_lrclib_by_id(agent: &ureq::Agent, id: u64) -> Option<Value> {
@@ -148,40 +209,106 @@ fn fetch_lrclib_by_id(agent: &ureq::Agent, id: u64) -> Option<Value> {
     fetch_json(agent, &url, None, DEFAULT_UA)
 }
 
-fn fetch_lrclib_match(agent: &ureq::Agent, title: &str, artist: &str) -> Option<Value> {
-    if !artist.is_empty() {
-        let qs = query_encode(&[("track_name", title), ("artist_name", artist)]);
-        let url = format!("https://lrclib.net/api/get?{qs}");
-        if let Some(exact) = fetch_json(agent, &url, None, DEFAULT_UA) {
-            let has_sync = exact.get("syncedLyrics").and_then(Value::as_str).is_some();
-            let has_plain = exact.get("plainLyrics").and_then(Value::as_str).is_some();
-            if has_sync || has_plain {
-                return Some(exact);
-            }
+fn resolve_lrclib_record(agent: &ureq::Agent, rec: Value) -> Value {
+    let has_body = rec.get("syncedLyrics").and_then(Value::as_str).is_some()
+        || rec.get("plainLyrics").and_then(Value::as_str).is_some()
+        || rec.get("lyricsfile").and_then(Value::as_str).is_some();
+    if has_body {
+        return rec;
+    }
+    if let Some(id) = rec.get("id").and_then(Value::as_u64).filter(|i| *i > 0) {
+        if let Some(full) = fetch_lrclib_by_id(agent, id) {
+            return full;
         }
     }
+    rec
+}
+
+fn record_has_word_timing(r: &Value) -> bool {
+    r.get("hasWordSync").and_then(Value::as_bool).unwrap_or(false)
+        || r.get("lyricsfile")
+            .and_then(Value::as_str)
+            .map(|s| s.contains("words:"))
+            .unwrap_or(false)
+        || r.get("syncedLyrics")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty() && s.contains('<') && s.contains('>'))
+            .unwrap_or(false)
+}
+
+fn fetch_lrclib_match(agent: &ureq::Agent, title: &str, artist: &str) -> Option<Value> {
+    let exact = if !artist.is_empty() {
+        let qs = query_encode(&[("track_name", title), ("artist_name", artist)]);
+        let url = format!("https://lrclib.net/api/get?{qs}");
+        fetch_json(agent, &url, None, DEFAULT_UA)
+    } else {
+        None
+    };
+
+    if let Some(ref ex) = exact {
+        if record_has_word_timing(ex) {
+            return exact;
+        }
+    }
+
     let q = if artist.is_empty() {
         title.to_string()
     } else {
         format!("{title} {artist}")
     };
     let list = search_lrclib(agent, &q);
-    list.iter()
-        .find(|r| {
-            r.get("syncedLyrics")
+    if let Some(word_hit) = list.iter().find(|r| record_has_word_timing(r)) {
+        return Some(resolve_lrclib_record(agent, word_hit.clone()));
+    }
+
+    if let Some(ref ex) = exact {
+        let has_sync = ex
+            .get("syncedLyrics")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || ex
+                .get("lyricsfile")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        if has_sync {
+            return exact;
+        }
+    }
+
+    if let Some(sync_hit) = list.iter().find(|r| {
+        r.get("hasSyncedLyrics").and_then(Value::as_bool).unwrap_or(false)
+            || r.get("syncedLyrics")
                 .and_then(Value::as_str)
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
-        })
-        .cloned()
-        .or_else(|| {
-            list.into_iter().find(|r| {
-                r.get("plainLyrics")
+            || r.get("lyricsfile")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }) {
+        return Some(resolve_lrclib_record(agent, sync_hit.clone()));
+    }
+
+    if let Some(ex) = exact.filter(|e| {
+        e.get("plainLyrics")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }) {
+        return Some(ex);
+    }
+
+    list.into_iter()
+        .find(|r| {
+            r.get("hasPlainLyrics").and_then(Value::as_bool).unwrap_or(false)
+                || r.get("plainLyrics")
                     .and_then(Value::as_str)
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false)
-            })
         })
+        .map(|r| resolve_lrclib_record(agent, r))
 }
 
 fn fetch_lyrics_ovh(agent: &ureq::Agent, title: &str, artist: &str) -> Option<String> {
@@ -227,8 +354,11 @@ pub fn search_songs(agent: &ureq::Agent, raw_query: &str) -> Value {
         }
         let id = r.get("id").and_then(Value::as_u64).unwrap_or(0);
         let synced = r.get("syncedLyrics").and_then(Value::as_str).unwrap_or("");
-        let has_sync = !synced.trim().is_empty();
-        let has_syll = has_sync && synced.contains('<') && synced.contains('>');
+        let has_sync = r.get("hasSyncedLyrics").and_then(Value::as_bool).unwrap_or(false)
+            || r.get("hasWordSync").and_then(Value::as_bool).unwrap_or(false)
+            || !synced.trim().is_empty()
+            || r.get("lyricsfile").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let has_syll = record_has_word_timing(&r);
         let dur_ms = (r.get("duration").and_then(Value::as_f64).unwrap_or(180.0) * 1000.0) as u64;
         let album = r.get("albumName").and_then(Value::as_str).unwrap_or("").trim();
         let key = norm_key(&title, &artist);
@@ -433,11 +563,17 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
             .and_then(Value::as_u64)
     });
 
-    let (ne_yrc, ne_lrc) = match ne_id {
+    let (ne_yrc, ne_klyric, ne_lrc) = match ne_id {
         Some(id) => fetch_netease_lyrics(agent, id),
-        None => (None, None),
+        None => (None, None, None),
     };
 
+    let lrc_lyricsfile = lrc_record
+        .as_ref()
+        .and_then(|r| r.get("lyricsfile"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
     let lrc_synced = lrc_record
         .as_ref()
         .and_then(|r| r.get("syncedLyrics"))
@@ -514,7 +650,15 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         )
     });
 
+    let has_lyricsfile_words = lrc_lyricsfile
+        .as_deref()
+        .map(|s| s.contains("words:"))
+        .unwrap_or(false);
     let has_elrc = lrc_synced
+        .as_deref()
+        .map(|s| s.contains('<') && s.contains('>'))
+        .unwrap_or(false);
+    let has_ne_elrc = ne_lrc
         .as_deref()
         .map(|s| s.contains('<') && s.contains('>'))
         .unwrap_or(false);
@@ -522,10 +666,18 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
     let mut plain_final = lrc_plain;
     let mut source = if ne_yrc.is_some() {
         "NetEase YRC"
+    } else if has_lyricsfile_words {
+        "LRCLIB Lyricsfile"
+    } else if ne_klyric.is_some() {
+        "NetEase KRC"
     } else if has_elrc {
         "LRCLIB ELRC"
+    } else if has_ne_elrc {
+        "NetEase ELRC"
     } else if lrc_synced.is_some() {
         "LRCLIB"
+    } else if lrc_lyricsfile.is_some() {
+        "LRCLIB Lyricsfile"
     } else if ne_lrc.is_some() {
         "NetEase LRC"
     } else if plain_final.is_some() {
@@ -535,13 +687,27 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         "Lyrics.ovh"
     };
 
-    if ne_yrc.is_none() && lrc_synced.is_none() && ne_lrc.is_none() && plain_final.is_none() {
+    if ne_yrc.is_none()
+        && ne_klyric.is_none()
+        && lrc_lyricsfile.is_none()
+        && lrc_synced.is_none()
+        && ne_lrc.is_none()
+        && plain_final.is_none()
+    {
         return None;
     }
 
     if source == "Lyrics.ovh" && plain_final.is_none() {
         source = "Unknown";
     }
+
+    let enhanced_lrc = if has_elrc {
+        lrc_synced.clone()
+    } else if has_ne_elrc {
+        ne_lrc.clone()
+    } else {
+        None
+    };
 
     Some(json!({
         "title": title,
@@ -552,7 +718,9 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         "previewUrl": preview_url,
         "source": source,
         "yrc": ne_yrc,
-        "enhancedLrc": if has_elrc { lrc_synced.clone() } else { None },
+        "klyric": ne_klyric,
+        "lyricsfile": lrc_lyricsfile,
+        "enhancedLrc": enhanced_lrc,
         "lrc": lrc_synced.or(ne_lrc),
         "plain": plain_final,
     }))
