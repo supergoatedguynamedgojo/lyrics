@@ -468,7 +468,133 @@ export class LyricWallpaperEngine {
     this.coverImage = image;
     this.coverTheme = theme;
     this.blurredCover = buildBlurredCoverBuffer(image, theme, blurStrength);
-    this.lastCoverKey = `${theme.hex}|${blurStrength}|${image?.src ?? 'synth'}`;
+    const p0 = theme.palette[0]?.join(',') ?? '';
+    const p1 = theme.palette[1]?.join(',') ?? '';
+    this.lastCoverKey = `${theme.hex}|${p0}|${p1}|${blurStrength}|${image?.src ?? 'synth'}`;
+  }
+
+  /**
+   * Renders a minimal frosted translucent acrylic pill containing the rounded album
+   * art thumbnail (or luminous palette vinyl fallback), bold song title, and artist name.
+   */
+  private drawAcrylicTrackBadge(
+    ctx: CanvasRenderingContext2D,
+    track: SongTrack,
+    anchorX: number,
+    anchorY: number,
+    maxWidth: number,
+    family: string,
+    align: 'center' | 'left' = 'center',
+    compact = false
+  ): void {
+    const thumbSize = compact ? 38 : 44;
+    const padX = compact ? 10 : 12;
+    const padY = compact ? 8 : 9;
+    const gap = compact ? 11 : 13;
+    const titleSize = compact ? 13 : 14.5;
+    const artistSize = compact ? 11 : 12;
+    const rightPad = compact ? 14 : 18;
+    const safeMaxW = Math.max(160, maxWidth);
+    const maxTextW = Math.max(60, safeMaxW - padX - thumbSize - gap - rightPad);
+
+    ctx.save();
+    ctx.font = `700 ${titleSize}px ${family}`;
+    const rawTitleW = ctx.measureText(track.title).width;
+    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    const rawArtistW = ctx.measureText(track.artist).width;
+
+    const textW = Math.min(maxTextW, Math.max(rawTitleW, rawArtistW));
+    const cardW = padX + thumbSize + gap + textW + rightPad;
+    const cardH = thumbSize + padY * 2;
+    const cardX = align === 'center' ? anchorX - cardW * 0.5 : anchorX;
+    const cardY = anchorY;
+    const cardR = Math.min(18, cardH * 0.3);
+
+    const [pr, pg, pb] = this.coverTheme.palette[0] ?? this.coverTheme.rgb;
+    const [sr, sg, sb] = this.coverTheme.palette[1] ?? this.coverTheme.rgb;
+
+    // Soft ambient shadow tinted with album color
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 8;
+    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
+    ctx.fillStyle = `rgba(${Math.round(12 + pr * 0.14)}, ${Math.round(16 + pg * 0.14)}, ${Math.round(30 + pb * 0.16)}, 0.58)`;
+    ctx.fill();
+    ctx.restore();
+
+    // Frosted acrylic internal tint wash
+    ctx.save();
+    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
+    ctx.clip();
+    const innerWash = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY + cardH);
+    innerWash.addColorStop(0, `rgba(${pr}, ${pg}, ${pb}, 0.22)`);
+    innerWash.addColorStop(0.55, 'rgba(255, 255, 255, 0.08)');
+    innerWash.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0.18)`);
+    ctx.fillStyle = innerWash;
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+
+    // Subtle specular top glass highlight
+    const spec = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH * 0.55);
+    spec.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+    spec.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = spec;
+    ctx.fillRect(cardX, cardY, cardW, cardH * 0.55);
+    ctx.restore();
+
+    // Crisp hairline acrylic glass rim
+    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Rounded square album art thumbnail
+    const tx = cardX + padX;
+    const ty = cardY + padY;
+    const tr = Math.max(8, thumbSize * 0.22);
+    ctx.save();
+    drawRoundedRect(ctx, tx, ty, thumbSize, thumbSize, tr);
+    ctx.clip();
+    if (this.coverImage) {
+      ctx.drawImage(this.coverImage, tx, ty, thumbSize, thumbSize);
+    } else if (this.blurredCover) {
+      ctx.drawImage(this.blurredCover, tx, ty, thumbSize, thumbSize);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(tx + thumbSize * 0.5, ty + thumbSize * 0.5, thumbSize * 0.28, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.beginPath();
+      ctx.arc(tx + thumbSize * 0.5, ty + thumbSize * 0.5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const fg = ctx.createLinearGradient(tx, ty, tx + thumbSize, ty + thumbSize);
+      fg.addColorStop(0, `rgb(${pr}, ${pg}, ${pb})`);
+      fg.addColorStop(1, `rgb(${sr}, ${sg}, ${sb})`);
+      ctx.fillStyle = fg;
+      ctx.fillRect(tx, ty, thumbSize, thumbSize);
+    }
+    ctx.restore();
+
+    drawRoundedRect(ctx, tx, ty, thumbSize, thumbSize, tr);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+
+    // Song title + Artist text
+    const textX = tx + thumbSize + gap;
+    const centerY = cardY + cardH * 0.5;
+    ctx.textAlign = 'left';
+    ctx.font = `700 ${titleSize}px ${family}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(track.title, textX, centerY - (compact ? 2.5 : 3), maxTextW);
+
+    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+    ctx.fillText(track.artist, textX, centerY + (compact ? 12 : 13.5), maxTextW);
+
+    ctx.restore();
   }
 
   public resize(): void {
@@ -1008,9 +1134,9 @@ export class LyricWallpaperEngine {
       this.focusY += (ty - this.focusY) * k;
     }
 
-    // 1. Subtle prime aperture edge vignette centered near active focus plane
-    const outerR = Math.hypot(w, h) * 0.65;
-    const innerR = Math.min(w, h) * 0.24;
+    // 1. Soft prime aperture edge vignette (keeps blurred acrylic album haze vibrant in corners)
+    const outerR = Math.hypot(w, h) * 0.72;
+    const innerR = Math.min(w, h) * 0.28;
     const vig = ctx.createRadialGradient(
       this.focusX,
       this.focusY,
@@ -1020,24 +1146,24 @@ export class LyricWallpaperEngine {
       outerR
     );
     vig.addColorStop(0, 'rgba(2, 4, 12, 0)');
-    vig.addColorStop(0.55, 'rgba(2, 4, 12, 0.14)');
-    vig.addColorStop(1, 'rgba(1, 3, 9, 0.62)');
+    vig.addColorStop(0.58, 'rgba(2, 4, 12, 0.08)');
+    vig.addColorStop(1, 'rgba(2, 4, 12, 0.34)');
     ctx.save();
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Cached top/bottom depth-of-field edge softening veils
+    // 2. Cached top/bottom depth-of-field edge softening veils (subtle so haze & bokeh shine through)
     const veilKey = `${w}x${h}`;
     if (veilKey !== this.cachedLensVeilKey || !this.cachedTopVeil || !this.cachedBotVeil) {
       this.cachedLensVeilKey = veilKey;
       const topVeil = ctx.createLinearGradient(0, 0, 0, h * 0.14);
-      topVeil.addColorStop(0, 'rgba(2, 4, 10, 0.36)');
-      topVeil.addColorStop(1, 'rgba(2, 4, 10, 0)');
+      topVeil.addColorStop(0, 'rgba(4, 7, 16, 0.2)');
+      topVeil.addColorStop(1, 'rgba(4, 7, 16, 0)');
       this.cachedTopVeil = topVeil;
 
       const botVeil = ctx.createLinearGradient(0, h * 0.86, 0, h);
-      botVeil.addColorStop(0, 'rgba(2, 4, 10, 0)');
-      botVeil.addColorStop(1, 'rgba(2, 4, 10, 0.42)');
+      botVeil.addColorStop(0, 'rgba(4, 7, 16, 0)');
+      botVeil.addColorStop(1, 'rgba(4, 7, 16, 0.24)');
       this.cachedBotVeil = botVeil;
     }
 
@@ -1047,12 +1173,12 @@ export class LyricWallpaperEngine {
     ctx.fillStyle = this.cachedBotVeil;
     ctx.fillRect(0, h * 0.86, w, h);
 
-    // 3. Whisper-soft coated glass halation bloom at focal point
+    // 3. Soft coated glass halation bloom at focal point
     ctx.globalCompositeOperation = 'lighter';
-    const halR = Math.max(120, Math.min(w, h) * 0.24);
+    const halR = Math.max(140, Math.min(w, h) * 0.28);
     const hal = ctx.createRadialGradient(this.focusX, this.focusY, 0, this.focusX, this.focusY, halR);
-    hal.addColorStop(0, this.coverTheme.glowRgba(0.068));
-    hal.addColorStop(0.5, 'rgba(148, 197, 255, 0.025)');
+    hal.addColorStop(0, this.coverTheme.glowRgba(0.095));
+    hal.addColorStop(0.5, 'rgba(186, 214, 255, 0.035)');
     hal.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = hal;
     ctx.beginPath();
@@ -2007,27 +2133,36 @@ export class LyricWallpaperEngine {
       this.cachedSquareLayout = layout;
     }
 
+    // Persistent frosted acrylic album art + song name badge above the Poster frame (stays rock-steady)
+    const badgeY = Math.max(20, Math.min(layout.bounds.y - 82, h * 0.14));
+    this.drawAcrylicTrackBadge(
+      ctx,
+      track,
+      centerX,
+      badgeY,
+      Math.min(420, w - 96),
+      family,
+      'center',
+      h < 680
+    );
+
+    // Subtle section label (e.g., CHORUS) tucked neatly right under the badge when active
+    if (!isIntro && line.isPeak && line.sectionLabel) {
+      ctx.save();
+      ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = this.coverTheme.softHex;
+      ctx.globalAlpha = 0.82;
+      const lblY = Math.min(layout.bounds.y - 12, badgeY + (h < 680 ? 70 : 78));
+      ctx.fillText(line.sectionLabel, centerX, lblY);
+      ctx.restore();
+    }
+
     const beatScale = isLensMode || this.reducedMotion ? 1 : 1 + audio.beat * (line.isPeak ? 0.026 : 0.013);
     ctx.save();
     ctx.translate(centerX, centerY);
     ctx.scale(beatScale, beatScale);
     ctx.translate(-centerX, -centerY);
-
-    // Minimal eyebrow above the square frame (no corner L-brackets, no duplicate lyrics)
-    const eyebrowText = isIntro
-      ? `${track.title} · ${track.artist}`
-      : line.isPeak && line.sectionLabel
-        ? line.sectionLabel
-        : '';
-    if (eyebrowText) {
-      ctx.save();
-      ctx.font = '600 12px "Plus Jakarta Sans", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = this.coverTheme.softHex;
-      ctx.globalAlpha = 0.85;
-      ctx.fillText(eyebrowText, centerX, layout.bounds.y - 16);
-      ctx.restore();
-    }
 
     // Determine currently active word index for Lens optical focus rack
     const activeWordIdx =
@@ -2274,6 +2409,18 @@ export class LyricWallpaperEngine {
       ctx.textAlign = 'right';
       ctx.fillText(`-${formatTimeMs(Math.max(0, safeDur - adjustedMs))}`, coverX + coverSize, barY + 18);
       ctx.restore();
+    } else {
+      // Wallpaper Mode: keep album art & song name gracefully visible as a frosted acrylic badge
+      this.drawAcrylicTrackBadge(
+        ctx,
+        track,
+        w * 0.5,
+        Math.max(22, h * 0.065),
+        Math.min(440, w - 96),
+        family,
+        'center',
+        h < 680
+      );
     }
 
     // 2. Vertically Scrolling Synced Lyrics Column (full-width centered when player is hidden in Wallpaper Mode)
@@ -2291,7 +2438,7 @@ export class LyricWallpaperEngine {
         ? w - 56
         : Math.max(260, w - listX - Math.max(48, w * 0.08));
     const anchorY = hidePlayer
-      ? h * 0.48
+      ? Math.max(h * 0.53, 180)
       : isNarrow
         ? coverY + coverSize + 135
         : h * 0.45;
@@ -2309,7 +2456,8 @@ export class LyricWallpaperEngine {
     ctx.save();
     ctx.beginPath();
     if (hidePlayer) {
-      ctx.rect(0, 40, w, h - 80);
+      const topClip = Math.max(96, h * 0.065 + 78);
+      ctx.rect(0, topClip, w, Math.max(120, h - topClip - 52));
     } else {
       ctx.rect(
         listX - 24,
@@ -3066,7 +3214,9 @@ export class LyricWallpaperEngine {
       this.meteors = [];
     }
 
-    const wantKey = `${this.coverTheme.hex}|${settings.albumBlur}|${this.coverImage?.src ?? 'synth'}`;
+    const p0 = this.coverTheme.palette[0]?.join(',') ?? '';
+    const p1 = this.coverTheme.palette[1]?.join(',') ?? '';
+    const wantKey = `${this.coverTheme.hex}|${p0}|${p1}|${settings.albumBlur}|${this.coverImage?.src ?? 'synth'}`;
     if (!this.blurredCover || wantKey !== this.lastCoverKey) {
       this.blurredCover = buildBlurredCoverBuffer(
         this.coverImage,

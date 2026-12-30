@@ -41,8 +41,8 @@ const DEFAULT_SETTINGS: VisualSettings = {
   bpmOverride: null,
   manualWordScale: 1.0,
   showAlbumBackdrop: true,
-  albumBlur: 44,
-  coverTintStrength: 0.45,
+  albumBlur: 38,
+  coverTintStrength: 0.72,
   filmGrain: true,
   hidePlayerInWallpaper: true,
 };

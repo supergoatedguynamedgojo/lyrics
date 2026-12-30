@@ -13,6 +13,11 @@ import {
   Volume2,
   Loader2,
   Wand2,
+  LayoutGrid,
+  Disc3,
+  Sparkles,
+  Focus,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   AudioSourceMode,
@@ -48,6 +53,25 @@ const MODE_ICONS: Record<VisualMode, React.ReactNode> = {
   noir: <Feather size={15} />,
 };
 
+const LAYOUT_OPTIONS: {
+  id: LyricLayout;
+  label: string;
+  desc: string;
+  icon: React.ReactNode;
+}[] = [
+  { id: 'lens', label: 'Lens', desc: 'Vertical focus flow', icon: <Focus size={15} /> },
+  { id: 'aura', label: 'Aura', desc: 'Album card & scroll', icon: <Disc3 size={15} /> },
+  { id: 'square', label: 'Poster', desc: 'Editorial square type', icon: <LayoutGrid size={15} /> },
+  { id: 'stars', label: 'Stars', desc: 'Constellation chart', icon: <Sparkles size={15} /> },
+];
+
+const FONT_OPTIONS: { id: FontStyle; label: string; sample: string; family: string }[] = [
+  { id: 'inter-tight', label: 'Inter Tight', sample: 'Aa', family: '"Inter Tight", system-ui, sans-serif' },
+  { id: 'jakarta', label: 'Jakarta Sans', sample: 'Aa', family: '"Plus Jakarta Sans", system-ui, sans-serif' },
+  { id: 'bricolage', label: 'Bricolage', sample: 'Aa', family: '"Bricolage Grotesque", system-ui, sans-serif' },
+  { id: 'instrument', label: 'Instrument Serif', sample: 'Aa', family: '"Instrument Serif", Georgia, serif' },
+];
+
 export function EffectsContent({
   settings,
   onChange,
@@ -61,12 +85,68 @@ export function EffectsContent({
   onAnalyzeWithAi,
   detectedBpm,
 }: Omit<EffectsDrawerProps, 'open' | 'onClose'>) {
+  const handleResetTuning = () => {
+    onChange({
+      wipeIntensity: 1.0,
+      particleDensity: 0.95,
+      reactiveStrength: 1.0,
+      manualWordScale: 1.0,
+      audioOffsetMs: 0,
+      bpmOverride: null,
+      showAlbumBackdrop: true,
+      albumBlur: 38,
+      coverTintStrength: 0.72,
+      filmGrain: true,
+    });
+  };
+
   return (
     <div className="space-y-6">
-        {/* Visual Mode Grid */}
+        {/* 1. Layout Chooser (Hero Placement) */}
         <section className="lf-fx-section">
           <div className="flex items-center justify-between mb-2.5">
-            <h3 className="text-xs font-medium text-slate-200">Atmosphere Mode</h3>
+            <h3 className="text-xs font-semibold text-slate-100">Lyric Layout</h3>
+            <span className="text-[11px] text-slate-400">Live switch</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {LAYOUT_OPTIONS.map((lay) => {
+              const active = settings.layout === lay.id;
+              return (
+                <button
+                  key={lay.id}
+                  type="button"
+                  onClick={() => onChange({ layout: lay.id })}
+                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-200 ${
+                    active
+                      ? 'bg-white/18 border-white/40 text-white shadow-[0_6px_22px_rgba(0,0,0,0.28)] scale-[1.01]'
+                      : 'bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/10 hover:border-white/20'
+                  }`}
+                >
+                  <span
+                    className="mt-0.5 shrink-0 p-1.5 rounded-lg"
+                    style={{
+                      backgroundColor: active ? 'var(--lf-accent)' : 'rgba(255,255,255,0.08)',
+                      color: active ? '#040916' : '#E2E8F0',
+                    }}
+                  >
+                    {lay.icon}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold leading-tight">{lay.label}</div>
+                    <div className="text-[11px] text-slate-400 leading-tight mt-1 truncate">
+                      {lay.desc}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 2. Atmosphere Mode Grid with Dual Color Swatch */}
+        <section className="lf-fx-section border-t border-white/10 pt-4">
+          <div className="flex items-center justify-between mb-2.5">
+            <h3 className="text-xs font-semibold text-slate-100">Atmosphere Mode</h3>
             <button
               type="button"
               onClick={onAnalyzeWithAi}
@@ -75,7 +155,7 @@ export function EffectsContent({
               style={{ color: 'var(--lf-accent)' }}
             >
               {analyzingAi ? <Loader2 size={12} className="animate-spin" /> : <Wand2 size={12} />}
-              <span>{analyzingAi ? 'Analyzing...' : 'Analyze Mood'}</span>
+              <span>{analyzingAi ? 'Analyzing...' : 'Auto Mood'}</span>
             </button>
           </div>
           {aiError && (
@@ -89,12 +169,20 @@ export function EffectsContent({
                   key={m.id}
                   type="button"
                   onClick={() => onChange({ mode: m.id, fontStyle: m.defaultFont })}
-                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-200 ${
+                  className={`relative overflow-hidden flex items-start gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-200 ${
                     active
-                      ? 'bg-white/14 border-white/30 text-white scale-[1.01]'
-                      : 'bg-white/[0.03] border-white/8 text-slate-300 hover:bg-white/8'
+                      ? 'bg-white/15 border-white/38 text-white shadow-[0_6px_20px_rgba(0,0,0,0.28)]'
+                      : 'bg-white/[0.04] border-white/8 text-slate-300 hover:bg-white/10 hover:border-white/18'
                   }`}
                 >
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 top-0 h-[2px]"
+                    style={{
+                      background: `linear-gradient(90deg, ${m.palette.accent}, ${m.palette.secondary})`,
+                      opacity: active ? 1 : 0.42,
+                    }}
+                  />
                   <span
                     className="mt-0.5 shrink-0"
                     style={{ color: active ? '#FFFFFF' : m.palette.accent }}
@@ -113,11 +201,14 @@ export function EffectsContent({
           </div>
         </section>
 
-        {/* Album Art Backdrop & Midnight Theme */}
-        <section className="lf-fx-section space-y-3 border-t border-white/8 pt-4">
-          <h3 className="text-xs font-medium text-slate-200">Cover Backdrop &amp; Theme Hint</h3>
+        {/* 3. Blurred Acrylic Album Backdrop & Light Haze */}
+        <section className="lf-fx-section space-y-3 border-t border-white/10 pt-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-slate-100">Acrylic Backdrop &amp; Haze</h3>
+            <span className="text-[11px] text-slate-400">All effects</span>
+          </div>
           <ToggleRow
-            label="Blurred album art live backdrop"
+            label="Blurred acrylic album backdrop"
             checked={settings.showAlbumBackdrop}
             onToggle={() => onChange({ showAlbumBackdrop: !settings.showAlbumBackdrop })}
           />
@@ -125,13 +216,13 @@ export function EffectsContent({
             label="Backdrop Blur"
             value={settings.albumBlur}
             display={`${Math.round(settings.albumBlur)} px`}
-            min={12}
+            min={8}
             max={80}
             step={2}
             onChange={(v) => onChange({ albumBlur: v })}
           />
           <SliderRow
-            label="Cover Color Hint"
+            label="Color Haze & Bokeh Orbs"
             value={settings.coverTintStrength}
             display={`${Math.round(settings.coverTintStrength * 100)}%`}
             min={0}
@@ -146,62 +237,61 @@ export function EffectsContent({
           />
         </section>
 
-        {/* Layout & Type */}
-        <section className="lf-fx-section space-y-3 border-t border-white/8 pt-4">
-          <h3 className="text-xs font-medium text-slate-200">Layout &amp; Typography</h3>
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-white/6">
-            {(
-              [
-                { id: 'square', label: 'Poster' },
-                { id: 'aura', label: 'Aura' },
-                { id: 'stars', label: 'Stars' },
-                { id: 'lens', label: 'Lens' },
-              ] as { id: LyricLayout; label: string }[]
-            ).map((lay) => (
-              <button
-                key={lay.id}
-                type="button"
-                onClick={() => onChange({ layout: lay.id })}
-                className={`py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                  settings.layout === lay.id
-                    ? 'bg-white text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                {lay.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-white/6">
-            {(
-              [
-                { id: 'inter-tight', label: 'Inter Tight' },
-                { id: 'jakarta', label: 'Jakarta Sans' },
-                { id: 'bricolage', label: 'Bricolage' },
-                { id: 'instrument', label: 'Instrument Serif' },
-              ] as { id: FontStyle; label: string }[]
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => onChange({ fontStyle: f.id })}
-                className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  settings.fontStyle === f.id
-                    ? 'bg-white/20 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+        {/* 4. Typography with Actual Font Previews */}
+        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
+          <h3 className="text-xs font-semibold text-slate-100">Typography</h3>
+          <div className="grid grid-cols-2 gap-1.5">
+            {FONT_OPTIONS.map((f) => {
+              const active = settings.fontStyle === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => onChange({ fontStyle: f.id })}
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left transition-all ${
+                    active
+                      ? 'bg-white/18 border-white/35 text-white'
+                      : 'bg-white/[0.04] border-white/8 text-slate-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <span
+                    className="text-base font-bold leading-none shrink-0 w-6 text-center"
+                    style={{ fontFamily: f.family, color: active ? 'var(--lf-accent)' : '#CBD5E1' }}
+                  >
+                    {f.sample}
+                  </span>
+                  <span className="text-xs font-medium truncate" style={{ fontFamily: f.family }}>
+                    {f.label}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </section>
 
-        {/* Fine Sliders */}
-        <section className="lf-fx-section space-y-3.5 border-t border-white/8 pt-4">
-          <h3 className="text-xs font-medium text-slate-200">Simulation Tuning</h3>
+        {/* 5. Fine Sliders with Reset */}
+        <section className="lf-fx-section space-y-3.5 border-t border-white/10 pt-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-slate-100">Simulation Tuning</h3>
+            <button
+              type="button"
+              onClick={handleResetTuning}
+              className="flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-white transition-colors"
+            >
+              <RotateCcw size={11} />
+              <span>Reset</span>
+            </button>
+          </div>
 
+          <SliderRow
+            label="Lyric Scale"
+            value={settings.manualWordScale}
+            display={`${Math.round(settings.manualWordScale * 100)}%`}
+            min={0.75}
+            max={1.35}
+            step={0.05}
+            onChange={(v) => onChange({ manualWordScale: v })}
+          />
           <SliderRow
             label="Wipe Intensity"
             value={settings.wipeIntensity}
@@ -230,15 +320,6 @@ export function EffectsContent({
             onChange={(v) => onChange({ reactiveStrength: v })}
           />
           <SliderRow
-            label="Lyric Scale"
-            value={settings.manualWordScale}
-            display={`${Math.round(settings.manualWordScale * 100)}%`}
-            min={0.75}
-            max={1.35}
-            step={0.05}
-            onChange={(v) => onChange({ manualWordScale: v })}
-          />
-          <SliderRow
             label="Sync Offset"
             value={settings.audioOffsetMs}
             display={`${settings.audioOffsetMs > 0 ? '+' : ''}${(settings.audioOffsetMs / 1000).toFixed(2)}s`}
@@ -258,14 +339,9 @@ export function EffectsContent({
           />
         </section>
 
-        {/* Playback Toggles */}
-        <section className="lf-fx-section space-y-2.5 border-t border-white/8 pt-4">
-          <h3 className="text-xs font-medium text-slate-200">Display Options</h3>
-          <ToggleRow
-            label="Show poster frame corner guides"
-            checked={settings.showNeighbors}
-            onToggle={() => onChange({ showNeighbors: !settings.showNeighbors })}
-          />
+        {/* 6. Display Options */}
+        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
+          <h3 className="text-xs font-semibold text-slate-100">Display Options</h3>
           <ToggleRow
             label="Loop best song part"
             checked={settings.autoPeakLoop}
@@ -277,7 +353,7 @@ export function EffectsContent({
             onToggle={() => onChange({ autoMoodSync: !settings.autoMoodSync })}
           />
           <ToggleRow
-            label="Hide player in wallpaper mode"
+            label="Hide playback bar in wallpaper mode"
             checked={settings.hidePlayerInWallpaper}
             onToggle={() =>
               onChange({ hidePlayerInWallpaper: !settings.hidePlayerInWallpaper })
@@ -285,14 +361,14 @@ export function EffectsContent({
           />
         </section>
 
-        {/* Audio Reactivity Input */}
-        <section className="lf-fx-section space-y-2.5 border-t border-white/8 pt-4">
-          <h3 className="text-xs font-medium text-slate-200">Beat Source</h3>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-white/6">
+        {/* 7. Audio Reactivity Input */}
+        <section className="lf-fx-section space-y-2.5 border-t border-white/10 pt-4">
+          <h3 className="text-xs font-semibold text-slate-100">Beat Source</h3>
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-white/[0.06]">
             <button
               type="button"
               onClick={() => onAudioModeChange('pulse')}
-              className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                 audioMode === 'pulse' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -302,7 +378,7 @@ export function EffectsContent({
               type="button"
               disabled={!hasPreviewUrl}
               onClick={() => onAudioModeChange('preview')}
-              className={`py-1.5 text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-35 ${
+              className={`py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-35 ${
                 audioMode === 'preview' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -312,7 +388,7 @@ export function EffectsContent({
             <button
               type="button"
               onClick={() => onAudioModeChange('mic')}
-              className={`py-1.5 text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+              className={`py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
                 audioMode === 'mic' ? 'bg-white text-slate-950' : 'text-slate-400 hover:text-white'
               }`}
             >

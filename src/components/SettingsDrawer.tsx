@@ -100,7 +100,7 @@ export function SettingsDrawer({
     <aside
       ref={panelRef}
       aria-label="Settings menu"
-      className="fixed top-16 right-4 bottom-6 w-[min(410px,calc(100vw-2rem))] z-50 rounded-2xl bg-[#040916]/90 backdrop-blur-2xl border border-white/12 shadow-[0_24px_80px_rgba(0,0,0,0.78)] flex flex-col overflow-hidden"
+      className="fixed top-16 right-4 bottom-6 w-[min(410px,calc(100vw-2rem))] z-50 rounded-2xl bg-[#070E20]/74 backdrop-blur-2xl border border-white/15 shadow-[0_24px_80px_rgba(0,0,0,0.62)] flex flex-col overflow-hidden"
     >
       {/* Header with live socket status */}
       <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10">

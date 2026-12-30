@@ -16,7 +16,12 @@ import {
   computeDynamicFontSize,
   findActiveLineState,
 } from './lyricAnalyzer';
-import { harmonizeCoverRgb, deriveThemeFromTitle } from './coverPalette';
+import {
+  buildAnalogousPalette,
+  deriveThemeFromTitle,
+  extractPaletteFromPixels,
+  harmonizeCoverRgb,
+} from './coverPalette';
 import {
   assignWordRoles,
   computeConstellationEdges,
@@ -714,6 +719,53 @@ test('computeConstellationEdges connects primary singing chain plus secondary tr
     assert.ok(e.from >= 0 && e.from < nodes.length);
     assert.ok(e.to >= 0 && e.to < nodes.length);
   }
+});
+
+test('coverPalette produces valid 4-swatch RGB light-haze palettes from theme and quadrant pixels', () => {
+  const derived = deriveThemeFromTitle('Neon Horizon', 'Skyline', 'aurora');
+  assert.equal(derived.palette.length, 4);
+  for (const swatch of derived.palette) {
+    assert.equal(swatch.length, 3);
+    for (const ch of swatch) {
+      assert.ok(ch >= 0 && ch <= 255, `RGB channel out of bounds: ${ch}`);
+    }
+  }
+
+  const analog = buildAnalogousPalette(210, 65, 62);
+  assert.equal(analog.length, 4);
+
+  // Build synthetic 4x4 RGBA image with 4 distinct quadrant colors (red, cyan, gold, violet)
+  const size = 4;
+  const pixels = new Uint8ClampedArray(size * size * 4);
+  const quadColors: [number, number, number][] = [
+    [235, 64, 52],
+    [40, 210, 235],
+    [245, 195, 45],
+    [155, 80, 240],
+  ];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const qi = (y < 2 ? 0 : 2) + (x < 2 ? 0 : 1);
+      const i = (y * size + x) * 4;
+      pixels[i] = quadColors[qi][0];
+      pixels[i + 1] = quadColors[qi][1];
+      pixels[i + 2] = quadColors[qi][2];
+      pixels[i + 3] = 255;
+    }
+  }
+
+  const extracted = extractPaletteFromPixels(pixels, size);
+  assert.equal(extracted.palette.length, 4);
+  const theme = harmonizeCoverRgb(
+    extracted.dominant[0],
+    extracted.dominant[1],
+    extracted.dominant[2],
+    extracted.palette
+  );
+  assert.equal(theme.palette.length, 4);
+  // Ensure swatches are genuinely distinct (not 4 identical copies)
+  const hexes = new Set(theme.palette.map((c) => `${c[0]},${c[1]},${c[2]}`));
+  assert.ok(hexes.size >= 3, `Expected distinct album palette swatches, got ${hexes.size}`);
 });
 
 
