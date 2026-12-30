@@ -759,39 +759,33 @@ export function selectLensWindowRows(
  */
 export function computeLensFlowSlot(delta: number, isIntro: boolean): LensFlowSlot {
   const absD = Math.abs(delta);
-  // Smooth continuous scale curve: center row = 1.0x, ±1 ≈ 0.50x, ±2 ≈ 0.35x, ±3 ≈ 0.25x
-  const scale = Math.max(0.24, Math.min(1.0, 1 / (1 + Math.pow(absD, 1.18) * 0.98)));
+  // Smooth continuous scale curve: center row = 1.0x, ±1 ≈ 0.52x, ±2 ≈ 0.33x, ±3 ≈ 0.24x
+  const scale = Math.max(0.22, Math.min(1.0, 1 / (1 + Math.pow(absD, 1.15) * 0.92)));
 
-  // Non-linear monotonic vertical packing so ±1 neighbors hug the huge focal row cleanly without colliding
+  // Smooth C∞ monotonic vertical spacing (eliminates velocity kinks at ±1 and ±2!)
   const sign = delta >= 0 ? 1 : -1;
-  const offsetYRatio =
-    sign *
-    (absD <= 1
-      ? absD * 0.96
-      : absD <= 2
-        ? 0.96 + (absD - 1) * 0.58
-        : 1.54 + (absD - 2) * 0.44);
+  const offsetYRatio = sign * (1.02 * Math.tanh(absD * 0.92) + 0.34 * absD);
 
   if (isIntro) {
-    const blurPx = absD < 0.08 ? 0 : Math.min(7.5, 1.2 + absD * 2.8);
-    const opacity = Math.max(0.18, 0.94 - absD * 0.22);
-    return { offsetYRatio, scale, blurPx, opacity, caOffset: Math.min(2.2, blurPx * 0.32) };
+    const introT = Math.min(1, absD / 2.2);
+    const introSmooth = introT * introT * (3 - 2 * introT);
+    const blurPx = absD < 0.005 ? 0 : Math.min(8.5, introSmooth * 8.5);
+    const opacity = Math.max(0.16, 0.94 - introSmooth * 0.72);
+    return { offsetYRatio, scale, blurPx, opacity, caOffset: Math.min(2.2, blurPx * 0.24) };
   }
 
-  // Distinct optical depth-of-field blur on EVERY word before and after the current focal row
-  const blurPx =
-    absD < 0.06
-      ? 0
-      : delta < 0
-        ? Math.min(13.5, 1.4 + (absD - 0.06) * 4.1)
-        : Math.min(14.5, 1.6 + (absD - 0.06) * 4.5);
+  // Smoothstep bokeh blur ramp: 0px at center with zero derivative snap, ~6.5px at ±1, ~14px at ±2
+  const bNorm = Math.min(1, absD / 2.05);
+  const bSmooth = bNorm * bNorm * (3 - 2 * bNorm);
+  const pastScale = delta < 0 ? 0.92 : 1.0;
+  const blurPx = absD < 0.005 ? 0 : Math.min(14.0, bSmooth * 14.0 * pastScale);
 
-  const opacity =
-    absD < 0.06
-      ? 1.0
-      : Math.max(0, Math.min(0.92, 1.0 - Math.pow(absD / 3.15, 0.85) * 0.92));
+  // Smooth fade curve reaching 0 cleanly near |delta| >= 3.2 so rows never pop out
+  const oNorm = Math.min(1, absD / 3.2);
+  const oSmooth = oNorm * oNorm * (3 - 2 * oNorm);
+  const opacity = absD < 0.005 ? 1.0 : Math.max(0, Math.min(1.0, 1.0 - oSmooth));
 
-  const caOffset = blurPx >= 0.8 ? Math.min(3.0, blurPx * 0.26) : 0;
+  const caOffset = blurPx >= 0.6 ? Math.min(2.8, blurPx * 0.22) : 0;
   return { offsetYRatio, scale, blurPx, opacity, caOffset };
 }
 

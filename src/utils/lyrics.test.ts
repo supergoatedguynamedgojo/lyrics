@@ -768,4 +768,46 @@ test('coverPalette produces valid 4-swatch RGB light-haze palettes from theme an
   assert.ok(hexes.size >= 3, `Expected distinct album palette swatches, got ${hexes.size}`);
 });
 
+test('stepCriticalSpring converges monotonically without overshoot and is frame-rate independent', async () => {
+  const { stepCriticalSpring } = await import('./syncDisplay');
+  // Single 60ms step vs four 15ms steps must agree closely
+  const coarse = stepCriticalSpring(0, 0, 1, 11.2, 0.06);
+  let fine = { value: 0, velocity: 0 };
+  for (let i = 0; i < 4; i++) {
+    fine = stepCriticalSpring(fine.value, fine.velocity, 1, 11.2, 0.015);
+  }
+  assert.ok(Math.abs(coarse.value - fine.value) < 0.002, `Expected frame-rate independence: ${coarse.value} vs ${fine.value}`);
+  assert.ok(Math.abs(coarse.velocity - fine.velocity) < 0.01);
 
+  // Must never overshoot target
+  let state = { value: 0, velocity: 0 };
+  let prev = 0;
+  for (let i = 0; i < 60; i++) {
+    state = stepCriticalSpring(state.value, state.velocity, 1, 11.2, 1 / 60);
+    assert.ok(state.value >= prev - 1e-6, `Expected monotone approach, got ${state.value} < ${prev}`);
+    assert.ok(state.value <= 1.0001, `Expected zero overshoot, got ${state.value}`);
+    prev = state.value;
+  }
+  assert.equal(state.value, 1);
+  assert.equal(state.velocity, 0);
+});
+
+test('computeLensBlurWeights cross-fades cleanly across 3 MIP levels summing to 1', async () => {
+  const { computeLensBlurWeights } = await import('./syncDisplay');
+  const sharp = computeLensBlurWeights(0);
+  assert.deepEqual(sharp, { sharpAlpha: 1, softAlpha: 0, heavyAlpha: 0 });
+
+  const soft = computeLensBlurWeights(5.5);
+  assert.deepEqual(soft, { sharpAlpha: 0, softAlpha: 1, heavyAlpha: 0 });
+
+  const heavy = computeLensBlurWeights(14);
+  assert.deepEqual(heavy, { sharpAlpha: 0, softAlpha: 0, heavyAlpha: 1 });
+
+  const mid1 = computeLensBlurWeights(2.75);
+  assert.ok(mid1.sharpAlpha > 0 && mid1.softAlpha > 0 && mid1.heavyAlpha === 0);
+  assert.ok(Math.abs(mid1.sharpAlpha + mid1.softAlpha + mid1.heavyAlpha - 1) < 1e-6);
+
+  const mid2 = computeLensBlurWeights(9.5);
+  assert.ok(mid2.sharpAlpha === 0 && mid2.softAlpha > 0 && mid2.heavyAlpha > 0);
+  assert.ok(Math.abs(mid2.sharpAlpha + mid2.softAlpha + mid2.heavyAlpha - 1) < 1e-6);
+});

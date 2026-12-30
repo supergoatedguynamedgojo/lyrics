@@ -414,6 +414,58 @@ let cachedAcrylicSheenGrad: CanvasGradient | null = null;
 let cachedVigGrad: CanvasGradient | null = null;
 let cachedGrainPattern: CanvasPattern | null = null;
 let cachedGrainCtx: CanvasRenderingContext2D | null = null;
+let cachedPalKey = '';
+let cachedHazeSprites: HTMLCanvasElement[] = [];
+let cachedOrbRimmedSprites: HTMLCanvasElement[] = [];
+let cachedOrbSoftSprites: HTMLCanvasElement[] = [];
+
+function ensurePaletteSprites(pal: [number, number, number][]): void {
+  const key = pal.map((c) => `${c[0]},${c[1]},${c[2]}`).join('|');
+  if (key === cachedPalKey && cachedHazeSprites.length === pal.length) return;
+  cachedPalKey = key;
+
+  cachedHazeSprites = pal.map(([cr, cg, cb]) =>
+    makeRadialSprite(160, [
+      [0, `rgba(${cr}, ${cg}, ${cb}, 1)`],
+      [0.48, `rgba(${cr}, ${cg}, ${cb}, 0.36)`],
+      [1, `rgba(${cr}, ${cg}, ${cb}, 0)`],
+    ])
+  );
+
+  cachedOrbSoftSprites = pal.map(([cr, cg, cb]) => {
+    const size = 96;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const g = c.getContext('2d');
+    if (!g) return c;
+    const r = size * 0.5;
+    const grad = g.createRadialGradient(r * 0.78, r * 0.78, r * 0.08, r, r, r);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.42)');
+    grad.addColorStop(0.32, `rgba(${cr}, ${cg}, ${cb}, 0.92)`);
+    grad.addColorStop(0.76, `rgba(${cr}, ${cg}, ${cb}, 0.32)`);
+    grad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    return c;
+  });
+
+  cachedOrbRimmedSprites = pal.map(([cr, cg, cb], i) => {
+    const size = 96;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const g = c.getContext('2d');
+    if (!g) return c;
+    g.drawImage(cachedOrbSoftSprites[i], 0, 0);
+    g.strokeStyle = `rgba(${Math.min(255, cr + 55)}, ${Math.min(255, cg + 55)}, ${Math.min(255, cb + 55)}, 0.52)`;
+    g.lineWidth = 1.6;
+    g.beginPath();
+    g.arc(size * 0.5, size * 0.5, size * 0.42, 0, Math.PI * 2);
+    g.stroke();
+    return c;
+  });
+}
 
 export function drawBackgroundAtmosphere(
   ctx: CanvasRenderingContext2D,
@@ -429,44 +481,65 @@ export function drawBackgroundAtmosphere(
   coverTheme: CoverTheme,
   coverTintStrength: number,
   blurredCover: HTMLCanvasElement | null,
-  showAlbumBackdrop: boolean
+  showAlbumBackdrop: boolean,
+  blackAcrylicBase = false
 ): void {
   const sprites = getSprites();
   const pulse = audio.beat * 0.34 + audio.bass * 0.24;
   const pal = coverTheme.palette.length >= 4 ? coverTheme.palette : [coverTheme.rgb, coverTheme.rgb, coverTheme.rgb, coverTheme.rgb];
   const tint = Math.max(0, Math.min(1, coverTintStrength));
 
-  const bgKey = `${w}x${h}|${mode}`;
+  const bgKey = `${w}x${h}|${mode}|${blackAcrylicBase ? 1 : 0}`;
   if (bgKey !== cachedBgKey || !cachedBaseGrad || !cachedScrimGrad || !cachedAcrylicSheenGrad || !cachedVigGrad) {
     cachedBgKey = bgKey;
     const [topCol, midCol, botCol] = MODE_BASE_STOPS[mode] ?? MODE_BASE_STOPS.constellation;
     const baseGrad = ctx.createLinearGradient(0, 0, w * 0.35, h);
-    baseGrad.addColorStop(0, topCol);
-    baseGrad.addColorStop(0.5, midCol);
-    baseGrad.addColorStop(1, botCol);
+    if (blackAcrylicBase) {
+      baseGrad.addColorStop(0, '#000000');
+      baseGrad.addColorStop(0.5, '#000000');
+      baseGrad.addColorStop(1, '#000000');
+    } else {
+      baseGrad.addColorStop(0, topCol);
+      baseGrad.addColorStop(0.5, midCol);
+      baseGrad.addColorStop(1, botCol);
+    }
     cachedBaseGrad = baseGrad;
 
-    // Breathable frosted acrylic scrim: lets album hues & light haze breathe through clearly
+    // Frosted acrylic scrim: keeps deep obsidian-black base while letting blurred poster breathe through
     const scrim = ctx.createRadialGradient(
-      w * 0.5,
-      h * 0.46,
-      Math.min(w, h) * 0.06,
+      w * 0.36,
+      h * 0.48,
+      Math.min(w, h) * 0.08,
       w * 0.5,
       h * 0.5,
-      Math.max(w, h) * 0.88
+      Math.max(w, h) * 0.92
     );
-    scrim.addColorStop(0, 'rgba(6, 10, 22, 0.26)');
-    scrim.addColorStop(0.55, 'rgba(5, 9, 20, 0.42)');
-    scrim.addColorStop(1, 'rgba(3, 6, 14, 0.62)');
+    if (blackAcrylicBase) {
+      scrim.addColorStop(0, 'rgba(0, 0, 0, 0.32)');
+      scrim.addColorStop(0.52, 'rgba(0, 0, 0, 0.52)');
+      scrim.addColorStop(1, 'rgba(0, 0, 0, 0.78)');
+    } else {
+      scrim.addColorStop(0, 'rgba(6, 10, 22, 0.26)');
+      scrim.addColorStop(0.55, 'rgba(5, 9, 20, 0.42)');
+      scrim.addColorStop(1, 'rgba(3, 6, 14, 0.62)');
+    }
     cachedScrimGrad = scrim;
 
     // Soft diagonal frosted acrylic glass reflection sheen
     const sheen = ctx.createLinearGradient(0, 0, w, h);
-    sheen.addColorStop(0, 'rgba(255, 255, 255, 0.055)');
-    sheen.addColorStop(0.32, 'rgba(255, 255, 255, 0.014)');
-    sheen.addColorStop(0.58, 'rgba(255, 255, 255, 0.0)');
-    sheen.addColorStop(0.82, 'rgba(255, 255, 255, 0.035)');
-    sheen.addColorStop(1, 'rgba(255, 255, 255, 0.008)');
+    if (blackAcrylicBase) {
+      sheen.addColorStop(0, 'rgba(255, 255, 255, 0.065)');
+      sheen.addColorStop(0.32, 'rgba(255, 255, 255, 0.018)');
+      sheen.addColorStop(0.55, 'rgba(255, 255, 255, 0.0)');
+      sheen.addColorStop(0.8, 'rgba(255, 255, 255, 0.038)');
+      sheen.addColorStop(1, 'rgba(255, 255, 255, 0.01)');
+    } else {
+      sheen.addColorStop(0, 'rgba(255, 255, 255, 0.055)');
+      sheen.addColorStop(0.32, 'rgba(255, 255, 255, 0.014)');
+      sheen.addColorStop(0.58, 'rgba(255, 255, 255, 0.0)');
+      sheen.addColorStop(0.82, 'rgba(255, 255, 255, 0.035)');
+      sheen.addColorStop(1, 'rgba(255, 255, 255, 0.008)');
+    }
     cachedAcrylicSheenGrad = sheen;
 
     // Gentle perimeter vignette keeping corners airy and colored
@@ -479,36 +552,40 @@ export function drawBackgroundAtmosphere(
       Math.max(w, h) * 0.88
     );
     vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(2,4,10,0.38)');
+    vig.addColorStop(1, blackAcrylicBase ? 'rgba(0,0,0,0.56)' : 'rgba(2,4,10,0.38)');
     cachedVigGrad = vig;
   }
 
-  // 1. Mode-Tinted Velvet Base (cached per viewport + mode)
+  // 1. Pure Black Base (Aura / Poster) or Mode-Tinted Velvet Base (Lens / Stars)
   ctx.fillStyle = cachedBaseGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // 2. Visible Blurred + Frosted Acrylic Album Art Backdrop (all effects)
-  if (showAlbumBackdrop && blurredCover) {
+  // 2. Visible Blurred + Frosted Acrylic Poster Backdrop on top of Black Base
+  if ((showAlbumBackdrop || blackAcrylicBase) && blurredCover) {
     ctx.save();
     const zoom = 1.2 + Math.sin(nowSec * 0.2) * 0.045 + pulse * 0.06;
     const panX = Math.sin(nowSec * 0.13) * w * 0.04;
     const panY = Math.cos(nowSec * 0.15) * h * 0.035;
     const drawSize = Math.max(w, h) * 1.18 * zoom;
-    ctx.globalAlpha = Math.min(0.78, 0.32 + tint * 0.44 + pulse * 0.06);
+    ctx.globalAlpha = blackAcrylicBase
+      ? Math.min(0.68, 0.26 + tint * 0.38 + pulse * 0.05)
+      : Math.min(0.78, 0.32 + tint * 0.44 + pulse * 0.06);
     ctx.translate(w * 0.5 + panX, h * 0.5 + panY);
     ctx.rotate(Math.sin(nowSec * 0.055) * 0.08);
     ctx.drawImage(blurredCover, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
     ctx.restore();
 
-    // Breathable frosted acrylic scrim + diagonal sheen
+    // Frosted acrylic dark scrim + specular glass sheen
     ctx.fillStyle = cachedScrimGrad;
     ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = cachedAcrylicSheenGrad;
     ctx.fillRect(0, 0, w, h);
   }
 
-  // 3. Drifting Light Haze Multi-Color Washes (sourced directly from album palette)
+  // 3. Drifting Light Haze Multi-Color Washes (cached sprites — zero per-frame gradients!)
   if (tint > 0.02) {
+    ensurePaletteSprites(pal);
+    const maxDim = Math.max(w, h);
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     const hazeNodes: [number, number, number, number, number][] = [
@@ -518,54 +595,33 @@ export function drawBackgroundAtmosphere(
       [0.76 + Math.sin(nowSec * 0.19) * 0.08, 0.74 + Math.cos(nowSec * 0.13) * 0.08, 0.52, 3, 0.17],
     ];
     for (const [nx, ny, rFrac, swIdx, baseA] of hazeNodes) {
-      const [cr, cg, cb] = pal[swIdx % pal.length];
-      const cx = w * nx;
-      const cy = h * ny;
-      const rad = Math.max(w, h) * (rFrac + pulse * 0.08);
-      const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rad);
-      const a0 = Math.min(0.42, (baseA + pulse * 0.08) * (0.45 + tint * 0.85));
-      grad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${a0.toFixed(3)})`);
-      grad.addColorStop(0.48, `rgba(${cr}, ${cg}, ${cb}, ${(a0 * 0.36).toFixed(3)})`);
-      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
+      const sp = cachedHazeSprites[swIdx % cachedHazeSprites.length];
+      if (!sp) continue;
+      const rad = maxDim * (rFrac + pulse * 0.08);
+      ctx.globalAlpha = Math.min(
+        blackAcrylicBase ? 0.3 : 0.42,
+        (baseA + pulse * 0.08) * (0.45 + tint * 0.85) * (blackAcrylicBase ? 0.72 : 1)
+      );
+      ctx.drawImage(sp, w * nx - rad, h * ny - rad, rad * 2, rad * 2);
     }
     ctx.restore();
 
-    // 3b. Small Floating Colored Acrylic Album Bokeh Orbs ("small coloured thingies from the album")
-    const orbScale = Math.min(1, 0.25 + tint * 0.9);
+    // 3b. Small Floating Colored Acrylic Album Bokeh Orbs (cached sprites — GPU blit!)
+    const orbScale = Math.min(1, 0.25 + tint * 0.9) * (blackAcrylicBase ? 0.82 : 1);
     const minDim = Math.min(w, h);
     ctx.save();
     for (let i = 0; i < ACRYLIC_ORBS.length; i++) {
       const orb = ACRYLIC_ORBS[i];
-      const [cr, cg, cb] = pal[orb.swatchIdx % pal.length];
-      // Smooth looping drift around home anchor
+      const spList = orb.hasRim ? cachedOrbRimmedSprites : cachedOrbSoftSprites;
+      const sp = spList[orb.swatchIdx % spList.length];
+      if (!sp) continue;
       const ox =
         (orb.x + Math.sin(nowSec * (0.14 + orb.speedX * 14) + orb.phase) * 0.045) * w;
       const oy =
         (orb.y + Math.cos(nowSec * (0.12 + Math.abs(orb.speedY) * 14) + orb.phase * 1.3) * 0.04) * h;
       const rad = Math.max(10, orb.radius * minDim) * (0.94 + Math.sin(nowSec * 0.65 + orb.phase) * 0.08 + pulse * 0.14);
-      const alpha = orb.alpha * orbScale * (0.78 + 0.22 * Math.sin(nowSec * 0.52 + orb.phase));
-
-      const og = ctx.createRadialGradient(ox - rad * 0.22, oy - rad * 0.22, rad * 0.08, ox, oy, rad);
-      og.addColorStop(0, `rgba(255, 255, 255, ${(alpha * 0.42).toFixed(3)})`);
-      og.addColorStop(0.32, `rgba(${cr}, ${cg}, ${cb}, ${(alpha * 0.92).toFixed(3)})`);
-      og.addColorStop(0.76, `rgba(${cr}, ${cg}, ${cb}, ${(alpha * 0.32).toFixed(3)})`);
-      og.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
-
-      ctx.fillStyle = og;
-      ctx.beginPath();
-      ctx.arc(ox, oy, rad, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Delicate frosted acrylic glass rim on crisp bokeh discs
-      if (orb.hasRim && rad >= 14) {
-        ctx.strokeStyle = `rgba(${Math.min(255, cr + 55)}, ${Math.min(255, cg + 55)}, ${Math.min(255, cb + 55)}, ${(alpha * 0.52).toFixed(3)})`;
-        ctx.lineWidth = 0.85;
-        ctx.beginPath();
-        ctx.arc(ox, oy, rad * 0.84, 0, Math.PI * 2);
-        ctx.stroke();
-      }
+      ctx.globalAlpha = orb.alpha * orbScale * (0.78 + 0.22 * Math.sin(nowSec * 0.52 + orb.phase));
+      ctx.drawImage(sp, ox - rad, oy - rad, rad * 2, rad * 2);
     }
     ctx.restore();
   }

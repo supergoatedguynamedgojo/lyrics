@@ -94,6 +94,55 @@ export function easeInOutCubic(t: number): number {
   return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
 }
 
+/**
+ * Analytical frame-rate-independent critically damped spring (zero overshoot, silky start/settle).
+ */
+export function stepCriticalSpring(
+  value: number,
+  velocity: number,
+  target: number,
+  omega: number,
+  dt: number
+): { value: number; velocity: number } {
+  const safeDt = Math.max(0, Math.min(0.1, dt));
+  const exp = Math.exp(-omega * safeDt);
+  const delta = value - target;
+  const temp = (velocity + omega * delta) * safeDt;
+  const nextVelocity = (velocity - omega * temp) * exp;
+  const nextValue = target + (delta + temp) * exp;
+  if (Math.abs(nextValue - target) < 0.0004 && Math.abs(nextVelocity) < 0.002) {
+    return { value: target, velocity: 0 };
+  }
+  return { value: nextValue, velocity: nextVelocity };
+}
+
+/**
+ * Computes continuous cross-fade weights across three static pre-rendered optical MIP levels
+ * (sharp 0px, soft ~5.5px, heavy ~13.5px) so Lens bokeh glides smoothly with zero per-frame blurs.
+ */
+export function computeLensBlurWeights(
+  blurPx: number,
+  softLevel = 5.5,
+  heavyLevel = 13.5
+): { sharpAlpha: number; softAlpha: number; heavyAlpha: number } {
+  const b = Math.max(0, blurPx);
+  if (b <= 0.01) {
+    return { sharpAlpha: 1, softAlpha: 0, heavyAlpha: 0 };
+  }
+  if (b < softLevel) {
+    const t = b / softLevel;
+    // Slight smooth crossfade keeping total visual energy rich
+    const s = t * t * (3 - 2 * t);
+    return { sharpAlpha: 1 - s, softAlpha: s, heavyAlpha: 0 };
+  }
+  if (b < heavyLevel) {
+    const t = (b - softLevel) / Math.max(0.1, heavyLevel - softLevel);
+    const s = t * t * (3 - 2 * t);
+    return { sharpAlpha: 0, softAlpha: 1 - s, heavyAlpha: s };
+  }
+  return { sharpAlpha: 0, softAlpha: 0, heavyAlpha: 1 };
+}
+
 export interface ConstellationEnvelope {
   alpha: number; // 0..1 overall fade
   driftY: number; // subtle vertical drift in px

@@ -411,11 +411,11 @@ export default function App() {
         if (!isFrozenZeroWhilePlaying && serverMoved) {
           lastServerPosRef.current = pos;
           const drift = Math.abs(timeRef.current - pos);
-          if (drift > 220) {
+          if (drift > 320) {
             timeRef.current = pos;
             setCurrentMs(pos);
           } else if (drift > 12) {
-            timeRef.current = timeRef.current + (pos - timeRef.current) * 0.45;
+            timeRef.current = timeRef.current + (pos - timeRef.current) * 0.18;
           }
         }
         setIsPlaying(playNow);
@@ -448,11 +448,11 @@ export default function App() {
     if (!isFrozenZeroWhilePlaying && serverMoved) {
       lastServerPosRef.current = pos;
       const drift = Math.abs(timeRef.current - pos);
-      if (drift > 220) {
+      if (drift > 320) {
         timeRef.current = pos;
         setCurrentMs(pos);
       } else if (drift > 12) {
-        timeRef.current = timeRef.current + (pos - timeRef.current) * 0.45;
+        timeRef.current = timeRef.current + (pos - timeRef.current) * 0.18;
       }
     }
     setIsPlaying(playNow);

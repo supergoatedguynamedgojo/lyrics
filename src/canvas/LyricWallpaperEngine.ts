@@ -27,12 +27,14 @@ import {
 } from '../utils/posterLayout';
 import {
   computeConstellationEnvelope,
+  computeLensBlurWeights,
   computeLineState,
   computeStarReveal,
   computeSyllableState,
   computeWordState,
   easeInOutCubic,
   getSyncDisplayMode,
+  stepCriticalSpring,
   type SyncDisplayMode,
 } from '../utils/syncDisplay';
 import type { AudioMetrics, BeatEngine } from '../audio/beatEngine';
@@ -337,6 +339,8 @@ export class LyricWallpaperEngine {
   private reducedMotion = false;
   private lastMode: VisualMode = 'inferno';
   private auraScrollY = 0;
+  private auraScrollVel = 0;
+  private auraScrollTrackId = '';
   private supportsFilter = false;
 
   private coverImage: HTMLImageElement | null = null;
@@ -363,8 +367,11 @@ export class LyricWallpaperEngine {
 
   // Smooth vertical Lens flow state (mix of 1-word and 2-word rows, max 6 words visible at once)
   private lensScrollFloat = 0;
+  private lensScrollVel = 0;
   private lensScrollTrackId = '';
+  private lensWordFocusFloat = new Map<number, number>();
   private cachedLensStreamKey = '';
+  private cachedLensWordCounts: number[] = [];
   private cachedLensRows: {
     rowIndex: number;
     words: {
@@ -382,14 +389,32 @@ export class LyricWallpaperEngine {
     string,
     { canvas: HTMLCanvasElement; drawX: number; drawY: number; drawW: number; drawH: number }
   >();
-  private lensFlowSpriteCache = new Map<
+  private lensFlowMipCache = new Map<
     string,
-    { canvas: HTMLCanvasElement; anchorX: number; anchorY: number; drawW: number; drawH: number }
+    {
+      sharp: HTMLCanvasElement;
+      soft: HTMLCanvasElement;
+      heavy: HTMLCanvasElement;
+      anchorX: number;
+      anchorY: number;
+      drawW: number;
+      drawH: number;
+      contentW: number;
+      canonFs: number;
+    }
   >();
   private activeWordScratch: HTMLCanvasElement | null = null;
-  private auraLineSpriteCache = new Map<
+  private auraLineMipCache = new Map<
     string,
-    { canvas: HTMLCanvasElement; padX: number; padY: number; drawW: number; drawH: number }
+    {
+      sharp: HTMLCanvasElement;
+      soft: HTMLCanvasElement;
+      padX: number;
+      padY: number;
+      drawW: number;
+      drawH: number;
+      baseFont: number;
+    }
   >();
   private auraActiveCache = new Map<
     string,
@@ -474,127 +499,176 @@ export class LyricWallpaperEngine {
   }
 
   /**
-   * Renders a minimal frosted translucent acrylic pill containing the rounded album
-   * art thumbnail (or luminous palette vinyl fallback), bold song title, and artist name.
+   * Shared big left-hand album poster image with title, artist, and optional progress bar below it.
+   * Used consistently by both Aura and Poster layouts (including Wallpaper Mode).
    */
-  private drawAcrylicTrackBadge(
+  private drawLeftPosterCard(
     ctx: CanvasRenderingContext2D,
     track: SongTrack,
-    anchorX: number,
-    anchorY: number,
-    maxWidth: number,
+    adjustedMs: number,
+    audio: AudioMetrics,
     family: string,
-    align: 'center' | 'left' = 'center',
-    compact = false
-  ): void {
-    const thumbSize = compact ? 38 : 44;
-    const padX = compact ? 10 : 12;
-    const padY = compact ? 8 : 9;
-    const gap = compact ? 11 : 13;
-    const titleSize = compact ? 13 : 14.5;
-    const artistSize = compact ? 11 : 12;
-    const rightPad = compact ? 14 : 18;
-    const safeMaxW = Math.max(160, maxWidth);
-    const maxTextW = Math.max(60, safeMaxW - padX - thumbSize - gap - rightPad);
+    w: number,
+    h: number,
+    showProgress: boolean,
+    sectionLabel?: string | null
+  ): {
+    isNarrow: boolean;
+    coverX: number;
+    coverY: number;
+    coverSize: number;
+    metaBottomY: number;
+    rightStartX: number;
+    rightWidth: number;
+  } {
+    const isNarrow = w < 760;
+    const coverSize = isNarrow
+      ? Math.min(210, w * 0.46)
+      : Math.min(390, Math.min(w * 0.31, h * 0.54));
 
-    ctx.save();
-    ctx.font = `700 ${titleSize}px ${family}`;
-    const rawTitleW = ctx.measureText(track.title).width;
-    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
-    const rawArtistW = ctx.measureText(track.artist).width;
+    const metaBlockH = showProgress ? 102 : sectionLabel ? 84 : 64;
+    const coverX = isNarrow
+      ? (w - coverSize) * 0.5
+      : Math.max(48, Math.min(112, w * 0.075));
+    const coverY = isNarrow
+      ? Math.max(66, h * 0.06)
+      : Math.max(52, (h - (coverSize + metaBlockH)) * 0.5);
 
-    const textW = Math.min(maxTextW, Math.max(rawTitleW, rawArtistW));
-    const cardW = padX + thumbSize + gap + textW + rightPad;
-    const cardH = thumbSize + padY * 2;
-    const cardX = align === 'center' ? anchorX - cardW * 0.5 : anchorX;
-    const cardY = anchorY;
-    const cardR = Math.min(18, cardH * 0.3);
-
+    const radius = Math.max(16, coverSize * 0.065);
     const [pr, pg, pb] = this.coverTheme.palette[0] ?? this.coverTheme.rgb;
     const [sr, sg, sb] = this.coverTheme.palette[1] ?? this.coverTheme.rgb;
 
-    // Soft ambient shadow tinted with album color
+    // 1. Large Album Poster Card
     ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-    ctx.shadowBlur = 24;
-    ctx.shadowOffsetY = 8;
-    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
-    ctx.fillStyle = `rgba(${Math.round(12 + pr * 0.14)}, ${Math.round(16 + pg * 0.14)}, ${Math.round(30 + pb * 0.16)}, 0.58)`;
+    const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * 0.014);
+    ctx.translate(coverX + coverSize * 0.5, coverY + coverSize * 0.5);
+    ctx.scale(beatScale, beatScale);
+    ctx.translate(-(coverX + coverSize * 0.5), -(coverY + coverSize * 0.5));
+
+    // Deep obsidian drop shadow tinted subtly with album color
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 48;
+    ctx.shadowOffsetY = 20;
+    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, radius);
+    ctx.fillStyle = '#07090F';
     ctx.fill();
-    ctx.restore();
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
 
-    // Frosted acrylic internal tint wash
+    // Clipped artwork + subtle acrylic sheen
     ctx.save();
-    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
-    ctx.clip();
-    const innerWash = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY + cardH);
-    innerWash.addColorStop(0, `rgba(${pr}, ${pg}, ${pb}, 0.22)`);
-    innerWash.addColorStop(0.55, 'rgba(255, 255, 255, 0.08)');
-    innerWash.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0.18)`);
-    ctx.fillStyle = innerWash;
-    ctx.fillRect(cardX, cardY, cardW, cardH);
-
-    // Subtle specular top glass highlight
-    const spec = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH * 0.55);
-    spec.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
-    spec.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = spec;
-    ctx.fillRect(cardX, cardY, cardW, cardH * 0.55);
-    ctx.restore();
-
-    // Crisp hairline acrylic glass rim
-    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, cardR);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Rounded square album art thumbnail
-    const tx = cardX + padX;
-    const ty = cardY + padY;
-    const tr = Math.max(8, thumbSize * 0.22);
-    ctx.save();
-    drawRoundedRect(ctx, tx, ty, thumbSize, thumbSize, tr);
+    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, radius);
     ctx.clip();
     if (this.coverImage) {
-      ctx.drawImage(this.coverImage, tx, ty, thumbSize, thumbSize);
+      ctx.drawImage(this.coverImage, coverX, coverY, coverSize, coverSize);
     } else if (this.blurredCover) {
-      ctx.drawImage(this.blurredCover, tx, ty, thumbSize, thumbSize);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-      ctx.lineWidth = 1;
+      ctx.drawImage(this.blurredCover, coverX, coverY, coverSize, coverSize);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.arc(tx + thumbSize * 0.5, ty + thumbSize * 0.5, thumbSize * 0.28, 0, Math.PI * 2);
+      ctx.arc(coverX + coverSize * 0.5, coverY + coverSize * 0.5, coverSize * 0.28, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
       ctx.beginPath();
-      ctx.arc(tx + thumbSize * 0.5, ty + thumbSize * 0.5, 2.2, 0, Math.PI * 2);
+      ctx.arc(coverX + coverSize * 0.5, coverY + coverSize * 0.5, 4, 0, Math.PI * 2);
       ctx.fill();
     } else {
-      const fg = ctx.createLinearGradient(tx, ty, tx + thumbSize, ty + thumbSize);
+      const fg = ctx.createLinearGradient(coverX, coverY, coverX + coverSize, coverY + coverSize);
       fg.addColorStop(0, `rgb(${pr}, ${pg}, ${pb})`);
       fg.addColorStop(1, `rgb(${sr}, ${sg}, ${sb})`);
       ctx.fillStyle = fg;
-      ctx.fillRect(tx, ty, thumbSize, thumbSize);
+      ctx.fillRect(coverX, coverY, coverSize, coverSize);
+    }
+
+    // Subtle top-left acrylic specular glass reflection
+    const glass = ctx.createLinearGradient(coverX, coverY, coverX + coverSize * 0.7, coverY + coverSize * 0.65);
+    glass.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+    glass.addColorStop(0.45, 'rgba(255, 255, 255, 0.02)');
+    glass.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = glass;
+    ctx.fillRect(coverX, coverY, coverSize, coverSize);
+    ctx.restore();
+
+    // Crisp hairline acrylic rim
+    drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, radius);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    // 2. Text directly below the big image (title + artist + optional progress bar / section label)
+    const titleSize = isNarrow
+      ? Math.max(17, Math.round(coverSize * 0.088))
+      : Math.max(20, Math.min(28, Math.round(coverSize * 0.072)));
+    const artistSize = isNarrow
+      ? Math.max(13, Math.round(coverSize * 0.064))
+      : Math.max(14, Math.min(18, Math.round(coverSize * 0.045)));
+    const textX = isNarrow ? coverX + coverSize * 0.5 : coverX;
+    const titleY = coverY + coverSize + (isNarrow ? 26 : 32);
+    const artistY = titleY + titleSize * 0.92 + 4;
+
+    ctx.save();
+    ctx.textAlign = isNarrow ? 'center' : 'left';
+    ctx.font = `700 ${titleSize}px ${family}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+    ctx.shadowBlur = 12;
+    ctx.fillText(track.title, textX, titleY, coverSize);
+    ctx.shadowBlur = 0;
+
+    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
+    ctx.fillText(track.artist, textX, artistY, coverSize);
+
+    let metaBottomY = artistY + 12;
+
+    if (showProgress) {
+      const barY = artistY + (isNarrow ? 18 : 22);
+      const safeDur = Math.max(1000, track.durationMs);
+      const pct = Math.max(0, Math.min(1, adjustedMs / safeDur));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+      drawRoundedRect(ctx, coverX, barY, coverSize, 3.5, 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      drawRoundedRect(ctx, coverX, barY, Math.max(4, coverSize * pct), 3.5, 2);
+      ctx.fill();
+
+      ctx.font = '500 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.62)';
+      ctx.textAlign = 'left';
+      ctx.fillText(formatTimeMs(adjustedMs), coverX, barY + 17);
+      ctx.textAlign = 'right';
+      ctx.fillText(`-${formatTimeMs(Math.max(0, safeDur - adjustedMs))}`, coverX + coverSize, barY + 17);
+      metaBottomY = barY + 26;
+    } else {
+      const barY = artistY + 14;
+      const safeDur = Math.max(1000, track.durationMs);
+      const pct = Math.max(0, Math.min(1, adjustedMs / safeDur));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      drawRoundedRect(ctx, coverX, barY, coverSize, 2, 1);
+      ctx.fill();
+      ctx.fillStyle = this.coverTheme.softHex;
+      drawRoundedRect(ctx, coverX, barY, Math.max(2, coverSize * pct), 2, 1);
+      ctx.fill();
+      metaBottomY = barY + 10;
+
+      if (sectionLabel) {
+        ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
+        ctx.fillStyle = this.coverTheme.softHex;
+        ctx.globalAlpha = 0.86;
+        ctx.textAlign = isNarrow ? 'center' : 'left';
+        ctx.fillText(sectionLabel, textX, barY + 22);
+        metaBottomY = barY + 30;
+      }
     }
     ctx.restore();
 
-    drawRoundedRect(ctx, tx, ty, thumbSize, thumbSize, tr);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-    ctx.lineWidth = 0.85;
-    ctx.stroke();
+    const rightStartX = isNarrow ? 28 : coverX + coverSize + Math.max(50, w * 0.052);
+    const rightWidth = isNarrow
+      ? Math.max(240, w - 56)
+      : Math.max(260, w - rightStartX - Math.max(44, w * 0.06));
 
-    // Song title + Artist text
-    const textX = tx + thumbSize + gap;
-    const centerY = cardY + cardH * 0.5;
-    ctx.textAlign = 'left';
-    ctx.font = `700 ${titleSize}px ${family}`;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillText(track.title, textX, centerY - (compact ? 2.5 : 3), maxTextW);
-
-    ctx.font = `500 ${artistSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
-    ctx.fillText(track.artist, textX, centerY + (compact ? 12 : 13.5), maxTextW);
-
-    ctx.restore();
+    return { isNarrow, coverX, coverY, coverSize, metaBottomY, rightStartX, rightWidth };
   }
 
   public resize(): void {
@@ -1313,55 +1387,88 @@ export class LyricWallpaperEngine {
   }
 
   /**
-   * Pre-blurs inactive Aura scrolling lines into tight offscreen sprites once per line/blur bucket.
+   * Renders a reusable 2-MIP sprite pair (sharp 0px + soft 4px) once per Aura line.
+   * Scaling and cross-fading via drawImage eliminates per-frame canvas allocations & ctx.filter blurs.
    */
-  private getBlurredAuraLineSprite(
+  private getAuraLineMipSet(
     text: string,
     family: string,
-    fontSize: number,
-    maxListW: number,
-    blurQuant: number
-  ): { canvas: HTMLCanvasElement; padX: number; padY: number; drawW: number; drawH: number } {
-    const fKey = Math.round(fontSize * 2) / 2;
-    const wKey = Math.round(maxListW / 8) * 8;
-    const key = `${text}|${family}|${fKey}|${wKey}|${blurQuant}`;
-    const hit = this.auraLineSpriteCache.get(key);
-    if (hit) return hit;
-
-    if (this.auraLineSpriteCache.size >= 56) {
-      const oldest = this.auraLineSpriteCache.keys().next().value;
-      if (oldest) this.auraLineSpriteCache.delete(oldest);
+    baseFont: number,
+    maxListW: number
+  ): {
+    sharp: HTMLCanvasElement;
+    soft: HTMLCanvasElement;
+    padX: number;
+    padY: number;
+    drawW: number;
+    drawH: number;
+    baseFont: number;
+  } {
+    const baseFKey = Math.max(16, Math.round(baseFont));
+    const wKey = Math.max(160, Math.round(maxListW / 16) * 16);
+    const key = `${text}|${family}|${baseFKey}|${wKey}`;
+    const hit = this.auraLineMipCache.get(key);
+    if (hit) {
+      this.auraLineMipCache.delete(key);
+      this.auraLineMipCache.set(key, hit);
+      return hit;
     }
 
-    const padX = Math.ceil(blurQuant * 2.4 + 10);
-    const padY = Math.ceil(blurQuant * 2.4 + fontSize * 0.35);
-    this.setFont(this.ctx, family, fKey, 600, false, -fKey * 0.025);
+    if (this.auraLineMipCache.size >= 64) {
+      const oldest = this.auraLineMipCache.keys().next().value;
+      if (oldest) this.auraLineMipCache.delete(oldest);
+    }
+
+    const softBlur = 4.0;
+    const padX = Math.ceil(softBlur * 2.5 + 12);
+    const padY = Math.ceil(softBlur * 2.5 + baseFKey * 0.35);
+    this.setFont(this.ctx, family, baseFKey, 600, false, -baseFKey * 0.025);
     const measuredW = Math.min(wKey, this.ctx.measureText(text).width);
     this.clearLetterSpacing(this.ctx);
 
     const drawW = Math.max(24, Math.ceil(measuredW + padX * 2));
-    const drawH = Math.max(20, Math.ceil(fKey * 1.3 + padY * 2));
-    const scale = Math.min(1.3, Math.max(1, this.dpr * 0.65));
+    const drawH = Math.max(20, Math.ceil(baseFKey * 1.3 + padY * 2));
+    const scale = Math.min(1.4, Math.max(1, this.dpr * 0.72));
 
-    const sprite = document.createElement('canvas');
-    sprite.width = Math.max(16, Math.ceil(drawW * scale));
-    sprite.height = Math.max(16, Math.ceil(drawH * scale));
-    const sCtx = sprite.getContext('2d');
-    if (sCtx) {
-      sCtx.scale(scale, scale);
-      if (this.supportsFilter && blurQuant > 0.1) {
-        sCtx.filter = `blur(${blurQuant.toFixed(1)}px)`;
-      }
-      this.setFont(sCtx, family, fKey, 600, false, -fKey * 0.025);
-      sCtx.textAlign = 'left';
-      sCtx.fillStyle = 'rgba(226, 232, 240, 0.9)';
-      sCtx.fillText(text, padX, padY + fKey * 0.95, wKey);
-      this.clearLetterSpacing(sCtx);
-      if (this.supportsFilter) sCtx.filter = 'none';
+    const sharp = document.createElement('canvas');
+    sharp.width = Math.max(16, Math.ceil(drawW * scale));
+    sharp.height = Math.max(16, Math.ceil(drawH * scale));
+    const shCtx = sharp.getContext('2d');
+    if (shCtx) {
+      shCtx.scale(scale, scale);
+      this.setFont(shCtx, family, baseFKey, 600, false, -baseFKey * 0.025);
+      shCtx.textAlign = 'left';
+      shCtx.fillStyle = 'rgba(226, 232, 240, 0.94)';
+      shCtx.fillText(text, padX, padY + baseFKey * 0.95, wKey);
+      this.clearLetterSpacing(shCtx);
     }
 
-    const entry = { canvas: sprite, padX, padY, drawW, drawH };
-    this.auraLineSpriteCache.set(key, entry);
+    const soft = document.createElement('canvas');
+    soft.width = sharp.width;
+    soft.height = sharp.height;
+    const soCtx = soft.getContext('2d');
+    if (soCtx) {
+      soCtx.scale(scale, scale);
+      if (this.supportsFilter) {
+        soCtx.filter = `blur(${softBlur.toFixed(1)}px)`;
+        soCtx.drawImage(sharp, 0, 0, drawW, drawH);
+        soCtx.filter = 'none';
+      } else {
+        const taps = 8;
+        const r = softBlur * 0.65;
+        soCtx.globalAlpha = 0.24;
+        soCtx.drawImage(sharp, 0, 0, drawW, drawH);
+        soCtx.globalAlpha = 0.13;
+        for (let i = 0; i < taps; i++) {
+          const a = (i * Math.PI * 2) / taps;
+          soCtx.drawImage(sharp, Math.cos(a) * r, Math.sin(a) * r, drawW, drawH);
+        }
+        soCtx.globalAlpha = 1;
+      }
+    }
+
+    const entry = { sharp, soft, padX, padY, drawW, drawH, baseFont: baseFKey };
+    this.auraLineMipCache.set(key, entry);
     return entry;
   }
 
@@ -1468,176 +1575,204 @@ export class LyricWallpaperEngine {
       }
     }
     this.cachedLensRows = rows;
+    this.cachedLensWordCounts = rows.map((r) => r.words.length);
     return rows;
   }
 
   /**
-   * Renders a blurred out-of-focus vertical Lens flow word (with subtle CA fringe,
-   * solid tilted badge block, and vector glyph) once into a tight offscreen sprite.
-   * Includes a multi-pass soft-blur fallback if ctx.filter is unavailable.
+   * Renders a canonical 3-MIP optical sprite set (sharp 0px, soft 5.5px + subtle CA,
+   * heavy 13.5px + gentle CA) once per unique word at CANON_FS = 96.
+   * All three MIPs share identical dimensions & anchor so GPU drawImage cross-fades are rock-steady
+   * with zero canvas allocations or ctx.filter blurs during Lens scrolling.
    */
-  private getLensFlowSprite(
+  private getLensFlowMipSet(
     text: string,
     role: 'normal' | 'hero' | 'boxed',
     glyph: WordGlyphKind | null,
-    fontSize: number,
     family: string,
-    blurQuant: number,
-    caOffset: number,
-    isPast: boolean,
     rgb: [number, number, number]
-  ): { canvas: HTMLCanvasElement; anchorX: number; anchorY: number; drawW: number; drawH: number } {
-    const fKey = Math.max(18, Math.round(fontSize / 2) * 2);
-    const caKey = Math.round(caOffset * 4);
+  ): {
+    sharp: HTMLCanvasElement;
+    soft: HTMLCanvasElement;
+    heavy: HTMLCanvasElement;
+    anchorX: number;
+    anchorY: number;
+    drawW: number;
+    drawH: number;
+    contentW: number;
+    canonFs: number;
+  } {
     const [lr, lg, lb] = rgb;
-    const key = `lf2|${text}|${role}|${glyph ?? ''}|${fKey}|${family}|${blurQuant}|${caKey}|${isPast ? 1 : 0}|${lr},${lg},${lb}`;
-    const hit = this.lensFlowSpriteCache.get(key);
-    if (hit) return hit;
-
-    if (this.lensFlowSpriteCache.size >= 96) {
-      const oldest = this.lensFlowSpriteCache.keys().next().value;
-      if (oldest) this.lensFlowSpriteCache.delete(oldest);
+    const key = `lfm|${text}|${role}|${glyph ?? ''}|${family}|${lr},${lg},${lb}`;
+    const hit = this.lensFlowMipCache.get(key);
+    if (hit) {
+      this.lensFlowMipCache.delete(key);
+      this.lensFlowMipCache.set(key, hit);
+      return hit;
     }
 
+    if (this.lensFlowMipCache.size >= 160) {
+      const oldest = this.lensFlowMipCache.keys().next().value;
+      if (oldest) this.lensFlowMipCache.delete(oldest);
+    }
+
+    const CANON_FS = 96;
+    const softBlur = 5.5;
+    const heavyBlur = 13.5;
     const weight = role === 'boxed' ? 900 : 800;
     const italic = role === 'boxed';
-    const ls = -fKey * 0.036;
-    this.setFont(this.ctx, family, fKey, weight, italic, ls);
+    const ls = -CANON_FS * 0.036;
+
+    this.setFont(this.ctx, family, CANON_FS, weight, italic, ls);
     const textW = Math.max(12, this.ctx.measureText(text).width);
     this.clearLetterSpacing(this.ctx);
 
-    const glyphSpace = glyph ? fKey * 0.64 : 0;
-    const badgePadX = role === 'boxed' ? fKey * 0.2 : 0;
-    const pad = Math.ceil(blurQuant * 2.6 + caOffset + fKey * 0.26 + 12);
-    const totalW = Math.ceil(textW + glyphSpace + badgePadX * 2 + pad * 2);
-    const totalH = Math.ceil(fKey * 1.45 + pad * 2);
-    const scale = Math.min(1.4, Math.max(1, this.dpr * 0.72));
-
-    const sprite = document.createElement('canvas');
-    sprite.width = Math.max(16, Math.ceil(totalW * scale));
-    sprite.height = Math.max(16, Math.ceil(totalH * scale));
-    const sCtx = sprite.getContext('2d');
+    const glyphSpace = glyph ? CANON_FS * 0.62 : 0;
+    const badgePadX = role === 'boxed' ? CANON_FS * 0.2 : 0;
+    const contentW = textW + glyphSpace + badgePadX * 2;
+    const pad = Math.ceil(heavyBlur * 2.5 + 3.2 + CANON_FS * 0.22 + 10);
+    const totalW = Math.ceil(contentW + pad * 2);
+    const totalH = Math.ceil(CANON_FS * 1.45 + pad * 2);
     const centerX = totalW * 0.5;
     const centerY = totalH * 0.5;
+    const scale = Math.min(1.15, Math.max(0.85, this.dpr * 0.65));
 
-    if (sCtx) {
-      const raw = document.createElement('canvas');
-      raw.width = sprite.width;
-      raw.height = sprite.height;
-      const rCtx = raw.getContext('2d');
-      if (rCtx) {
-        rCtx.scale(scale, scale);
-        this.setFont(rCtx, family, fKey, weight, italic, ls);
-        rCtx.textAlign = 'left';
-        const accentHex = `rgb(${lr}, ${lg}, ${lb})`;
+    const drawCore = (targetCtx: CanvasRenderingContext2D, caOffset: number) => {
+      targetCtx.scale(scale, scale);
+      this.setFont(targetCtx, family, CANON_FS, weight, italic, ls);
+      targetCtx.textAlign = 'left';
+      const accentHex = `rgb(${lr}, ${lg}, ${lb})`;
+      const glyphLeft = glyph && role !== 'boxed';
+      const leftX = centerX - contentW * 0.5;
+      const wordX = leftX + (glyphLeft ? glyphSpace : 0) + badgePadX;
+      const baselineY = centerY + CANON_FS * 0.34;
 
-        const glyphLeft = glyph && role !== 'boxed';
-        const contentW = textW + glyphSpace + badgePadX * 2;
-        const leftX = centerX - contentW * 0.5;
-        const wordX = leftX + (glyphLeft ? glyphSpace : 0) + badgePadX;
-        const baselineY = centerY + fKey * 0.34;
+      if (role === 'boxed') {
+        targetCtx.save();
+        targetCtx.translate(wordX + textW * 0.5, centerY);
+        targetCtx.rotate(0.028);
+        targetCtx.transform(1, 0, -0.06, 1, 0, 0);
+        targetCtx.fillStyle = accentHex;
+        drawRoundedRect(
+          targetCtx,
+          -textW * 0.5 - badgePadX,
+          -CANON_FS * 0.52,
+          textW + badgePadX * 2,
+          CANON_FS * 1.06,
+          Math.max(5, CANON_FS * 0.08)
+        );
+        targetCtx.fill();
+        targetCtx.fillStyle = '#050814';
+        targetCtx.fillText(text, -textW * 0.5, CANON_FS * 0.34);
+        targetCtx.restore();
 
-        if (role === 'boxed') {
-          rCtx.save();
-          rCtx.translate(wordX + textW * 0.5, centerY);
-          rCtx.rotate(0.028);
-          rCtx.transform(1, 0, -0.06, 1, 0, 0);
-          rCtx.fillStyle = isPast ? accentHex : `rgba(${lr}, ${lg}, ${lb}, 0.92)`;
-          drawRoundedRect(
-            rCtx,
-            -textW * 0.5 - badgePadX,
-            -fKey * 0.52,
-            textW + badgePadX * 2,
-            fKey * 1.06,
-            Math.max(4, fKey * 0.08)
+        if (glyph) {
+          drawWordGlyph(
+            targetCtx,
+            glyph,
+            wordX + textW + badgePadX + CANON_FS * 0.36,
+            centerY,
+            CANON_FS * 0.28,
+            `rgba(${lr}, ${lg}, ${lb}, 0.72)`,
+            '#040712'
           );
-          rCtx.fill();
-          rCtx.fillStyle = '#050814';
-          rCtx.fillText(text, -textW * 0.5, fKey * 0.34);
-          rCtx.restore();
-
-          if (glyph) {
-            drawWordGlyph(
-              rCtx,
-              glyph,
-              wordX + textW + badgePadX + fKey * 0.36,
-              centerY,
-              fKey * 0.28,
-              `rgba(${lr}, ${lg}, ${lb}, ${isPast ? 0.72 : 0.62})`,
-              '#040712'
-            );
-          }
-        } else {
-          // Subtle chromatic aberration fringe matching Image 1 optical lens bokeh
-          if (caOffset > 0.25) {
-            rCtx.save();
-            rCtx.globalCompositeOperation = 'screen';
-            rCtx.globalAlpha = 0.28;
-            rCtx.fillStyle = '#60a5fa';
-            rCtx.fillText(text, wordX - caOffset, baselineY);
-            rCtx.fillStyle = '#e879f9';
-            rCtx.fillText(text, wordX + caOffset, baselineY);
-            rCtx.restore();
-          }
-
-          rCtx.fillStyle = isPast
-            ? `rgba(${lr}, ${lg}, ${lb}, 0.92)`
-            : `rgba(${lr}, ${lg}, ${lb}, 0.76)`;
-          rCtx.fillText(text, wordX, baselineY);
-
-          if (glyph) {
-            drawWordGlyph(
-              rCtx,
-              glyph,
-              leftX + fKey * 0.24,
-              centerY - fKey * 0.02,
-              fKey * 0.3,
-              isPast ? `rgba(${lr}, ${lg}, ${lb}, 0.78)` : `rgba(${lr}, ${lg}, ${lb}, 0.66)`,
-              '#040712'
-            );
-          }
         }
-        this.clearLetterSpacing(rCtx);
-      }
-
-      sCtx.scale(scale, scale);
-      if (this.supportsFilter && blurQuant > 0.1) {
-        sCtx.filter = `blur(${blurQuant.toFixed(1)}px)`;
-        sCtx.drawImage(raw, 0, 0, totalW, totalH);
-        sCtx.filter = 'none';
-      } else if (blurQuant > 0.1) {
-        // Software multi-tap radial blur fallback for engines without Canvas2D filter support
-        const taps = 8;
-        const r = Math.min(10, blurQuant * 0.62);
-        sCtx.globalAlpha = 0.22;
-        sCtx.drawImage(raw, 0, 0, totalW, totalH);
-        sCtx.globalAlpha = 0.14;
-        for (let i = 0; i < taps; i++) {
-          const a = (i * Math.PI * 2) / taps;
-          sCtx.drawImage(raw, Math.cos(a) * r, Math.sin(a) * r, totalW, totalH);
-        }
-        sCtx.globalAlpha = 1;
       } else {
-        sCtx.drawImage(raw, 0, 0, totalW, totalH);
+        if (caOffset > 0.25) {
+          targetCtx.save();
+          targetCtx.globalCompositeOperation = 'screen';
+          targetCtx.globalAlpha = 0.26;
+          targetCtx.fillStyle = '#60a5fa';
+          targetCtx.fillText(text, wordX - caOffset, baselineY);
+          targetCtx.fillStyle = '#e879f9';
+          targetCtx.fillText(text, wordX + caOffset, baselineY);
+          targetCtx.restore();
+        }
+        targetCtx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.92)`;
+        targetCtx.fillText(text, wordX, baselineY);
+
+        if (glyph) {
+          drawWordGlyph(
+            targetCtx,
+            glyph,
+            leftX + CANON_FS * 0.24,
+            centerY - CANON_FS * 0.02,
+            CANON_FS * 0.3,
+            `rgba(${lr}, ${lg}, ${lb}, 0.76)`,
+            '#040712'
+          );
+        }
       }
-    }
+      this.clearLetterSpacing(targetCtx);
+    };
+
+    const cw = Math.max(16, Math.ceil(totalW * scale));
+    const ch = Math.max(16, Math.ceil(totalH * scale));
+
+    const sharp = document.createElement('canvas');
+    sharp.width = cw;
+    sharp.height = ch;
+    const shCtx = sharp.getContext('2d');
+    if (shCtx) drawCore(shCtx, 0);
+
+    const makeBlurredMip = (blurPx: number, caOffset: number, mipScale: number) => {
+      const mw = Math.max(16, Math.ceil(totalW * mipScale));
+      const mh = Math.max(16, Math.ceil(totalH * mipScale));
+      const raw = document.createElement('canvas');
+      raw.width = cw;
+      raw.height = ch;
+      const rCtx = raw.getContext('2d');
+      if (rCtx) drawCore(rCtx, caOffset);
+
+      const out = document.createElement('canvas');
+      out.width = mw;
+      out.height = mh;
+      const oCtx = out.getContext('2d');
+      if (oCtx) {
+        oCtx.scale(mipScale, mipScale);
+        if (this.supportsFilter) {
+          oCtx.filter = `blur(${blurPx.toFixed(1)}px)`;
+          oCtx.drawImage(raw, 0, 0, totalW, totalH);
+          oCtx.filter = 'none';
+        } else {
+          // Software multi-tap radial blur fallback for engines without Canvas2D filter support
+          const taps = 8;
+          const r = Math.min(12, blurPx * 0.65);
+          oCtx.globalAlpha = 0.22;
+          oCtx.drawImage(raw, 0, 0, totalW, totalH);
+          oCtx.globalAlpha = 0.14;
+          for (let i = 0; i < taps; i++) {
+            const a = (i * Math.PI * 2) / taps;
+            oCtx.drawImage(raw, Math.cos(a) * r, Math.sin(a) * r, totalW, totalH);
+          }
+          oCtx.globalAlpha = 1;
+        }
+      }
+      return out;
+    };
+
+    const soft = makeBlurredMip(softBlur, 1.8, Math.min(0.85, scale));
+    const heavy = makeBlurredMip(heavyBlur, 3.0, Math.min(0.55, scale));
 
     const entry = {
-      canvas: sprite,
+      sharp,
+      soft,
+      heavy,
       anchorX: centerX,
       anchorY: centerY,
       drawW: totalW,
       drawH: totalH,
+      contentW,
+      canonFs: CANON_FS,
     };
-    this.lensFlowSpriteCache.set(key, entry);
+    this.lensFlowMipCache.set(key, entry);
     return entry;
   }
 
   /**
    * Layout 4 (Lens — Image 1 style): Smooth vertical flowing word stream (~140% larger scale).
-   * Mixes 1-word rows (for large/hero/boxed words) and 2-word rows (when two small words fit),
-   * showing at most 6 words total at once. Applies strong optical bokeh blur to EVERY word
-   * before and after the current active word (including non-active sibling words on 2-word rows).
+   * Driven by a critically damped spring, pre-rendered 3-MIP optical bokeh cross-fades, and smooth
+   * 2-word sibling focus transitions so every word glide is 60/120fps silky with exact highlights.
    */
   private renderLensFlow(
     ctx: CanvasRenderingContext2D,
@@ -1682,22 +1817,37 @@ export class LyricWallpaperEngine {
       }
     }
 
-    // Smooth upward glide (snap instantly on track change or large scrub jump)
+    // Critically damped spring vertical glide (zero overshoot, silky start/settle)
     if (
       this.lensScrollTrackId !== track.id ||
       Math.abs(focusRowIdx - this.lensScrollFloat) > 5
     ) {
       this.lensScrollTrackId = track.id;
       this.lensScrollFloat = focusRowIdx;
+      this.lensScrollVel = 0;
+      this.lensWordFocusFloat.clear();
+    } else if (this.reducedMotion) {
+      this.lensScrollFloat = focusRowIdx;
+      this.lensScrollVel = 0;
     } else {
-      const followRate = this.reducedMotion ? 1 : 1 - Math.exp(-dt * 10.5);
-      this.lensScrollFloat += (focusRowIdx - this.lensScrollFloat) * followRate;
+      const next = stepCriticalSpring(
+        this.lensScrollFloat,
+        this.lensScrollVel,
+        focusRowIdx,
+        11.2,
+        dt
+      );
+      this.lensScrollFloat = next.value;
+      this.lensScrollVel = next.velocity;
     }
 
-    // Select at most 6 WORDS total centered around the smooth scroll row
-    const counts = rows.map((r) => r.words.length);
-    const win = selectLensWindowRows(counts, this.lensScrollFloat, 6);
-    const visibleRows = rows.slice(win.start, win.end);
+    // Select at most 6 words when settled; expand by 1 fading buffer row while actively scrolling so rows never pop
+    const win = selectLensWindowRows(this.cachedLensWordCounts, this.lensScrollFloat, 6);
+    const isScrolling =
+      Math.abs(this.lensScrollVel) > 0.04 || Math.abs(focusRowIdx - this.lensScrollFloat) > 0.08;
+    const winStart = isScrolling ? Math.max(0, win.start - 1) : win.start;
+    const winEnd = isScrolling ? Math.min(rows.length, win.end + 1) : win.end;
+    const visibleRows = rows.slice(winStart, winEnd);
 
     // ~140% larger focal typography so the active row commands the stage like Image 1
     const baseFocal =
@@ -1721,6 +1871,9 @@ export class LyricWallpaperEngine {
         Math.abs(a.rowIndex - this.lensScrollFloat)
     );
 
+    const siblingRate = this.reducedMotion ? 1 : 1 - Math.exp(-Math.min(0.1, dt) * 14);
+    const activeTargetIdx = activeWordGlobalIdx >= 0 ? activeWordGlobalIdx : focusWordGlobalIdx;
+
     let hasFrontier = false;
     let fx = centerX;
     let fy = centerY;
@@ -1729,89 +1882,107 @@ export class LyricWallpaperEngine {
     for (const row of orderedRows) {
       const delta = row.rowIndex - this.lensScrollFloat;
       const slot = computeLensFlowSlot(delta, isIntro);
-      if (slot.opacity <= 0.02) continue;
+      if (slot.opacity <= 0.015) continue;
 
       const isPair = row.words.length === 2;
-      // Give 2-word rows slightly balanced scale so both small words sit crisply side by side
-      let fontSize = Math.max(20, baseFocal * slot.scale * (isPair ? 0.84 : 1.0));
       const gapRatio = 0.28;
       const maxAllowedW = w * 0.84;
 
-      // Measure full row width and auto-fit cleanly inside 84% of viewport width
-      const measureItemTotal = (it: (typeof row.words)[number], fs: number) => {
-        const isBx = it.role === 'boxed';
-        this.setFont(ctx, family, fs, isBx ? 900 : 800, isBx, -fs * 0.036);
-        const tw = ctx.measureText(it.word.text).width;
-        const gs = it.glyph ? fs * 0.62 : 0;
-        const bp = isBx ? fs * 0.4 : 0;
-        return { tw, gs, bp, total: tw + gs + bp };
-      };
-
-      const rawMetrics = row.words.map((it) => measureItemTotal(it, fontSize));
-      const rawGap = isPair ? fontSize * gapRatio : 0;
-      const rawRowW = rawMetrics.reduce((s, m) => s + m.total, 0) + rawGap;
-      if (rawRowW > maxAllowedW) {
-        fontSize = Math.max(18, fontSize * (maxAllowedW / Math.max(1, rawRowW)));
+      // Pre-fetch canonical MIPs and compute exact row width with zero ctx.measureText calls
+      const mips = row.words.map((it) =>
+        this.getLensFlowMipSet(it.word.text, it.role, it.glyph, family, [lr, lg, lb])
+      );
+      let fontSize = Math.max(20, baseFocal * slot.scale * (isPair ? 0.84 : 1.0));
+      const baseContentSum = mips.reduce((s, mp) => s + mp.contentW / mp.canonFs, 0);
+      const unitRowW = baseContentSum + (isPair ? gapRatio : 0);
+      if (unitRowW * fontSize > maxAllowedW) {
+        fontSize = Math.max(18, maxAllowedW / Math.max(0.01, unitRowW));
       }
-      this.clearLetterSpacing(ctx);
 
-      const metrics = row.words.map((it) => measureItemTotal(it, fontSize));
-      this.clearLetterSpacing(ctx);
+      const itemTotals = mips.map((mp) => (mp.contentW / mp.canonFs) * fontSize);
       const gap = isPair ? fontSize * gapRatio : 0;
-      const rowTotalW = metrics.reduce((s, m) => s + m.total, 0) + gap;
+      const rowTotalW = itemTotals.reduce((s, v) => s + v, 0) + gap;
       const drawY = centerY + slot.offsetYRatio * baseFocal;
       const isRowPast = delta < 0;
 
       let cursorX = centerX - rowTotalW * 0.5;
       for (let wi = 0; wi < row.words.length; wi++) {
         const item = row.words[wi];
-        const m = metrics[wi];
-        const slotCenterX = cursorX + m.total * 0.5;
-        cursorX += m.total + gap;
+        const mip = mips[wi];
+        const itemW = itemTotals[wi];
+        const slotCenterX = cursorX + itemW * 0.5;
+        cursorX += itemW + gap;
 
         const isWordFocused =
           !isIntro &&
           syncMode !== 'line' &&
-          (activeWordGlobalIdx >= 0
-            ? item.globalIndex === activeWordGlobalIdx
-            : item.globalIndex === focusWordGlobalIdx);
+          item.globalIndex === activeTargetIdx;
 
-        // Determine per-word blur:
-        // - Non-active rows: strong unmistakable bokeh blur from `slot.blurPx`
-        // - 2-word active row: non-current sibling word (before OR after active word) gets clear soft blur!
-        const isSiblingBlurred =
-          !isIntro && syncMode !== 'line' && isPair && slot.blurPx < 0.5 && !isWordFocused;
-        const wordBlurPx = isSiblingBlurred ? 3.8 : slot.blurPx;
-        const wordCaOffset = isSiblingBlurred ? 1.4 : slot.caOffset;
-        const wordOpacity = isSiblingBlurred ? 0.58 : slot.opacity;
-        const wordIsPast = isRowPast || item.globalIndex < (activeWordGlobalIdx >= 0 ? activeWordGlobalIdx : focusWordGlobalIdx);
-
-        // FAST PATH: Cached blurred offscreen sprite for EVERY word before/after the active word
-        if (wordBlurPx >= 0.45) {
-          const blurQuant = Math.max(1.0, Math.round(wordBlurPx * 2) / 2);
-          const sp = this.getLensFlowSprite(
-            item.word.text,
-            item.role,
-            item.glyph,
-            fontSize,
-            family,
-            blurQuant,
-            wordCaOffset,
-            wordIsPast,
-            [lr, lg, lb]
-          );
-          ctx.save();
-          ctx.globalAlpha = wordOpacity;
-          ctx.drawImage(
-            sp.canvas,
-            slotCenterX - sp.anchorX,
-            drawY - sp.anchorY,
-            sp.drawW,
-            sp.drawH
-          );
-          ctx.restore();
-          continue;
+        // Smooth sibling focus factor (1 = focused/sharp, 0 = blurred sibling on 2-word row)
+        let focusAmt = 1;
+        if (isPair && !isIntro && syncMode !== 'line') {
+          const targetFocus = isWordFocused ? 1 : 0;
+          const prevFocus = this.lensWordFocusFloat.get(item.globalIndex);
+          focusAmt =
+            prevFocus === undefined
+              ? targetFocus
+              : prevFocus + (targetFocus - prevFocus) * siblingRate;
+          if (Math.abs(focusAmt - targetFocus) < 0.004) focusAmt = targetFocus;
+          this.lensWordFocusFloat.set(item.globalIndex, focusAmt);
+        } else {
+          this.lensWordFocusFloat.delete(item.globalIndex);
         }
+
+        const siblingBlurPx = isPair && !isIntro && syncMode !== 'line' ? (1 - focusAmt) * 3.8 : 0;
+        const wordBlurPx = Math.max(slot.blurPx, siblingBlurPx);
+        const siblingOpacityMul =
+          isPair && !isIntro && syncMode !== 'line' ? 0.58 + focusAmt * 0.42 : 1;
+        const wordOpacity = slot.opacity * siblingOpacityMul;
+        const wordIsPast = isRowPast || item.globalIndex < activeTargetIdx;
+        const mipAlphaMul = wordIsPast ? 1 : 0.86;
+
+        const weights = computeLensBlurWeights(wordBlurPx);
+        const mipScale = fontSize / mip.canonFs;
+        const mDrawW = mip.drawW * mipScale;
+        const mDrawH = mip.drawH * mipScale;
+        const mDrawX = slotCenterX - mip.anchorX * mipScale;
+        const mDrawY = drawY - mip.anchorY * mipScale;
+
+        // Smooth cross-fade factor for the crisp native-DPR exact syllable/word highlight path
+        const sharpPathOpacity =
+          wordBlurPx <= 0.04
+            ? 1
+            : wordBlurPx >= 0.28
+              ? 0
+              : 1 -
+                ((wordBlurPx - 0.04) / 0.24) *
+                  ((wordBlurPx - 0.04) / 0.24) *
+                  (3 - 2 * ((wordBlurPx - 0.04) / 0.24));
+
+        // Blit pre-rendered MIP layers (zero ctx.filter, zero allocations while scrolling)
+        if (sharpPathOpacity < 0.999) {
+          const mipBaseAlpha = wordOpacity * mipAlphaMul * (1 - sharpPathOpacity);
+          if (weights.heavyAlpha > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = mipBaseAlpha * weights.heavyAlpha;
+            ctx.drawImage(mip.heavy, mDrawX, mDrawY, mDrawW, mDrawH);
+            ctx.restore();
+          }
+          if (weights.softAlpha > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = mipBaseAlpha * weights.softAlpha;
+            ctx.drawImage(mip.soft, mDrawX, mDrawY, mDrawW, mDrawH);
+            ctx.restore();
+          }
+          if (weights.sharpAlpha > 0.01 && wordBlurPx >= 0.28) {
+            ctx.save();
+            ctx.globalAlpha = mipBaseAlpha * weights.sharpAlpha;
+            ctx.drawImage(mip.sharp, mDrawX, mDrawY, mDrawW, mDrawH);
+            ctx.restore();
+          }
+        }
+
+        if (sharpPathOpacity <= 0.005) continue;
 
         // SHARP FOCAL PATH: Render active word directly at crisp native DPR with exact syllable/word highlight
         const isBoxed = item.role === 'boxed';
@@ -1820,11 +1991,11 @@ export class LyricWallpaperEngine {
         const finalLs = -fontSize * 0.036;
         this.setFont(ctx, family, fontSize, weight, italic, finalLs);
         ctx.textAlign = 'left';
-        const textW = m.tw;
-        const glyphSpace = m.gs;
+        const textW = ctx.measureText(item.word.text).width;
+        const glyphSpace = item.glyph ? fontSize * 0.62 : 0;
         const badgePadX = isBoxed ? fontSize * 0.2 : 0;
         const glyphOnLeft = Boolean(item.glyph && !isBoxed);
-        const leftX = slotCenterX - m.total * 0.5;
+        const leftX = slotCenterX - itemW * 0.5;
         const wordX = leftX + (glyphOnLeft ? glyphSpace : 0) + badgePadX;
         const baselineY = drawY + fontSize * 0.34;
 
@@ -1834,7 +2005,7 @@ export class LyricWallpaperEngine {
           !isIntro && (syncMode === 'line' ? lineState.state === 'active' : wState.state === 'active');
 
         ctx.save();
-        ctx.globalAlpha = wordOpacity;
+        ctx.globalAlpha = wordOpacity * sharpPathOpacity;
 
         if (isActWord && !isBoxed) {
           ctx.save();
@@ -2107,12 +2278,32 @@ export class LyricWallpaperEngine {
   } {
     const syncMode = getSyncDisplayMode(track.syncTier);
     const isIntro = activeIndex === -1;
-    const centerX = w * 0.5;
-    const centerY = h * 0.48;
-    const boxSize = Math.max(260, Math.min(w * 0.68, h * 0.58, 600));
+
+    // 1. Big Left-Hand Album Poster + Text Below It (always shown in Poster)
+    const posterCard = this.drawLeftPosterCard(
+      ctx,
+      track,
+      adjustedMs,
+      audio,
+      family,
+      w,
+      h,
+      false,
+      !isIntro && line.isPeak ? line.sectionLabel : null
+    );
+
+    const centerX = posterCard.isNarrow
+      ? w * 0.5
+      : posterCard.rightStartX + posterCard.rightWidth * 0.5;
+    const centerY = posterCard.isNarrow
+      ? posterCard.metaBottomY + Math.max(120, (h - posterCard.metaBottomY - 36) * 0.5)
+      : h * 0.49;
+    const boxSize = posterCard.isNarrow
+      ? Math.max(220, Math.min(w * 0.86, (h - posterCard.metaBottomY - 40) * 0.88))
+      : Math.max(260, Math.min(posterCard.rightWidth * 0.9, h * 0.66, 620));
 
     // Memoize layout so we run 0 measureText calls/frame while a line plays
-    const sqKey = `${track.id}|${line.index}|${line.text}|${w}x${h}|${isLensMode ? 1 : 0}|${family}|${settings.manualWordScale.toFixed(2)}`;
+    const sqKey = `${track.id}|${line.index}|${line.text}|${w}x${h}|${Math.round(posterCard.rightWidth)}|${isLensMode ? 1 : 0}|${family}|${settings.manualWordScale.toFixed(2)}`;
     let layout = this.cachedSquareLayout;
     if (!layout || sqKey !== this.cachedSquareKey) {
       this.cachedSquareKey = sqKey;
@@ -2131,31 +2322,6 @@ export class LyricWallpaperEngine {
         }
       );
       this.cachedSquareLayout = layout;
-    }
-
-    // Persistent frosted acrylic album art + song name badge above the Poster frame (stays rock-steady)
-    const badgeY = Math.max(20, Math.min(layout.bounds.y - 82, h * 0.14));
-    this.drawAcrylicTrackBadge(
-      ctx,
-      track,
-      centerX,
-      badgeY,
-      Math.min(420, w - 96),
-      family,
-      'center',
-      h < 680
-    );
-
-    // Subtle section label (e.g., CHORUS) tucked neatly right under the badge when active
-    if (!isIntro && line.isPeak && line.sectionLabel) {
-      ctx.save();
-      ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = this.coverTheme.softHex;
-      ctx.globalAlpha = 0.82;
-      const lblY = Math.min(layout.bounds.y - 12, badgeY + (h < 680 ? 70 : 78));
-      ctx.fillText(line.sectionLabel, centerX, lblY);
-      ctx.restore();
     }
 
     const beatScale = isLensMode || this.reducedMotion ? 1 : 1 + audio.beat * (line.isPeak ? 0.026 : 0.013);
@@ -2330,141 +2496,57 @@ export class LyricWallpaperEngine {
     h: number,
     hidePlayer = false
   ): void {
-    const isNarrow = w < 760;
-    const coverSize = isNarrow
-      ? Math.min(180, w * 0.42)
-      : Math.min(310, Math.min(w * 0.26, h * 0.42));
+    // 1. Big Left-Hand Album Poster + Text Below It (always shown in Aura, including Wallpaper Mode)
+    const auraCard = this.drawLeftPosterCard(
+      ctx,
+      track,
+      adjustedMs,
+      audio,
+      family,
+      w,
+      h,
+      !hidePlayer,
+      null
+    );
+    const isNarrow = auraCard.isNarrow;
 
-    const coverX = isNarrow ? (w - coverSize) * 0.5 : Math.max(48, w * 0.14);
-    const coverY = isNarrow ? 116 : h * 0.46 - coverSize * 0.54;
-
-    if (!hidePlayer) {
-      // 1. Floating Rounded Album Cover Card on Left
-      ctx.save();
-      const beatScale = 1 + (this.reducedMotion ? 0 : audio.beat * 0.018);
-      ctx.translate(coverX + coverSize * 0.5, coverY + coverSize * 0.5);
-      ctx.scale(beatScale, beatScale);
-      ctx.translate(-(coverX + coverSize * 0.5), -(coverY + coverSize * 0.5));
-
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-      ctx.shadowBlur = 42;
-      ctx.shadowOffsetY = 18;
-      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-      ctx.fillStyle = '#081226';
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.shadowOffsetY = 0;
-
-      ctx.save();
-      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-      ctx.clip();
-      if (this.coverImage) {
-        ctx.drawImage(this.coverImage, coverX, coverY, coverSize, coverSize);
-      } else if (this.blurredCover) {
-        ctx.drawImage(this.blurredCover, coverX, coverY, coverSize, coverSize);
-        // Clean vinyl artwork emblem fallback
-        ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(coverX + coverSize * 0.5, coverY + coverSize * 0.5, coverSize * 0.28, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // Subtle crisp glass rim around album cover
-      drawRoundedRect(ctx, coverX, coverY, coverSize, coverSize, Math.max(16, coverSize * 0.08));
-      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.restore();
-
-      // Track title, artist & hairline progress bar right beneath the cover
-      const metaY = coverY + coverSize + 26;
-      const cx = coverX + coverSize * 0.5;
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.font = `700 ${Math.max(16, Math.round(coverSize * 0.068))}px ${family}`;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillText(track.title, cx, metaY, coverSize);
-
-      ctx.font = `500 ${Math.max(12, Math.round(coverSize * 0.048))}px "Plus Jakarta Sans", system-ui, sans-serif`;
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
-      ctx.fillText(track.artist, cx, metaY + 20, coverSize);
-
-      // Hairline scrubber bar
-      const barY = metaY + 38;
-      const safeDur = Math.max(1000, track.durationMs);
-      const pct = Math.max(0, Math.min(1, adjustedMs / safeDur));
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
-      drawRoundedRect(ctx, coverX, barY, coverSize, 3, 2);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      drawRoundedRect(ctx, coverX, barY, Math.max(3, coverSize * pct), 3, 2);
-      ctx.fill();
-
-      ctx.font = '500 11px "JetBrains Mono", monospace';
-      ctx.fillStyle = 'rgba(203, 213, 225, 0.6)';
-      ctx.textAlign = 'left';
-      ctx.fillText(formatTimeMs(adjustedMs), coverX, barY + 18);
-      ctx.textAlign = 'right';
-      ctx.fillText(`-${formatTimeMs(Math.max(0, safeDur - adjustedMs))}`, coverX + coverSize, barY + 18);
-      ctx.restore();
+    // 2. Vertically Scrolling Synced Lyrics Column on the right-hand side (critically damped spring)
+    const targetIdx = Math.max(0, activeIndex);
+    if (
+      this.auraScrollTrackId !== track.id ||
+      Math.abs(targetIdx - this.auraScrollY) > 6
+    ) {
+      this.auraScrollTrackId = track.id;
+      this.auraScrollY = targetIdx;
+      this.auraScrollVel = 0;
+    } else if (this.reducedMotion) {
+      this.auraScrollY = targetIdx;
+      this.auraScrollVel = 0;
     } else {
-      // Wallpaper Mode: keep album art & song name gracefully visible as a frosted acrylic badge
-      this.drawAcrylicTrackBadge(
-        ctx,
-        track,
-        w * 0.5,
-        Math.max(22, h * 0.065),
-        Math.min(440, w - 96),
-        family,
-        'center',
-        h < 680
-      );
+      const next = stepCriticalSpring(this.auraScrollY, this.auraScrollVel, targetIdx, 9.5, dt);
+      this.auraScrollY = next.value;
+      this.auraScrollVel = next.velocity;
     }
 
-    // 2. Vertically Scrolling Synced Lyrics Column (full-width centered when player is hidden in Wallpaper Mode)
-    const targetIdx = Math.max(0, activeIndex);
-    this.auraScrollY += (targetIdx - this.auraScrollY) * Math.min(1, dt * 6.5);
-
-    const listX = hidePlayer
-      ? w * 0.5
-      : isNarrow
-        ? 28
-        : coverX + coverSize + Math.max(54, w * 0.065);
-    const maxListW = hidePlayer
-      ? Math.max(260, w * 0.82)
-      : isNarrow
-        ? w - 56
-        : Math.max(260, w - listX - Math.max(48, w * 0.08));
-    const anchorY = hidePlayer
-      ? Math.max(h * 0.53, 180)
-      : isNarrow
-        ? coverY + coverSize + 135
-        : h * 0.45;
-    const rowStep = hidePlayer
-      ? Math.max(56, Math.min(78, h * 0.088))
-      : isNarrow
-        ? 44
-        : Math.max(48, Math.min(64, h * 0.072));
-    const activeFont = hidePlayer
-      ? Math.max(28, Math.min(48, h * 0.054))
-      : isNarrow
-        ? 22
-        : Math.max(24, Math.min(34, h * 0.038));
+    const listX = isNarrow ? w * 0.5 : auraCard.rightStartX;
+    const maxListW = auraCard.rightWidth;
+    const anchorY = isNarrow
+      ? auraCard.metaBottomY + Math.max(96, (h - auraCard.metaBottomY - 32) * 0.45)
+      : h * 0.48;
+    const rowStep = isNarrow
+      ? 44
+      : Math.max(52, Math.min(72, h * 0.08));
+    const activeFont = isNarrow
+      ? 22
+      : Math.max(26, Math.min(40, h * 0.044));
 
     ctx.save();
     ctx.beginPath();
-    if (hidePlayer) {
-      const topClip = Math.max(96, h * 0.065 + 78);
-      ctx.rect(0, topClip, w, Math.max(120, h - topClip - 52));
+    if (isNarrow) {
+      const topClip = auraCard.metaBottomY + 12;
+      ctx.rect(0, topClip, w, Math.max(110, h - topClip - 24));
     } else {
-      ctx.rect(
-        listX - 24,
-        isNarrow ? coverY + coverSize + 86 : 72,
-        maxListW + 48,
-        isNarrow ? h - (coverY + coverSize + 190) : h - 180
-      );
+      ctx.rect(listX - 24, 48, maxListW + 48, Math.max(160, h - 96));
     }
     ctx.clip();
 
@@ -2476,34 +2558,49 @@ export class LyricWallpaperEngine {
       const y = anchorY + dist * rowStep;
       const absD = Math.abs(dist);
       const isCurrent = i === targetIdx;
-      const isPast = i < targetIdx;
-      // Asymmetric optical depth: already-played lines stay crisper & brighter than upcoming lines
+      const isPast = dist < 0;
+      // Smooth continuous optical depth fading cleanly from center outward
+      const settleT = Math.min(1, absD / 0.65);
+      const settleEase = settleT * settleT * (3 - 2 * settleT);
+      const pastAlpha = Math.max(0.32, 0.72 - absD * 0.1);
+      const futureAlpha = Math.max(0.12, 0.44 - absD * 0.1);
       const alpha = isCurrent
         ? 1
-        : isPast
-          ? Math.max(0.32, 0.72 - absD * 0.1)
-          : Math.max(0.12, 0.44 - absD * 0.1);
-      const fSize = isCurrent ? activeFont : activeFont * Math.max(0.84, 0.94 - absD * 0.02);
+        : 1 + ((isPast ? pastAlpha : futureAlpha) - 1) * settleEase;
+      const fSize = activeFont * (1 - settleEase * (1 - Math.max(0.84, 0.94 - absD * 0.02)));
 
       if (!isCurrent) {
-        // Offscreen cached blurred sprite for inactive Aura lines (ZERO full-canvas ctx.filter!)
+        // Static 2-MIP cached line sprite scaled & cross-faded cleanly with drawImage (ZERO mid-scroll blurs!)
         const blurRaw = isPast
-          ? Math.min(1.5, 0.3 + absD * 0.26)
-          : Math.min(5.0, 2.0 + absD * 1.1);
-        const blurQuant = Math.max(0.5, Math.round(blurRaw * 2) / 2);
-        const sp = this.getBlurredAuraLineSprite(line.text, family, fSize, maxListW, blurQuant);
-        const drawX = hidePlayer ? listX - sp.drawW * 0.5 : listX - sp.padX;
-        const drawY = y - sp.padY - (Math.round(fSize * 2) / 2) * 0.95;
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.drawImage(sp.canvas, drawX, drawY, sp.drawW, sp.drawH);
-        ctx.restore();
+          ? Math.min(1.8, 0.3 + absD * 0.28)
+          : Math.min(4.5, 1.8 + absD * 1.0);
+        const tBlur = Math.max(0, Math.min(1, blurRaw / 4.0));
+        const softAlpha = tBlur * tBlur * (3 - 2 * tBlur);
+        const sharpAlpha = 1 - softAlpha;
+        const sp = this.getAuraLineMipSet(line.text, family, activeFont, maxListW);
+        const s = fSize / sp.baseFont;
+        const scaledW = sp.drawW * s;
+        const scaledH = sp.drawH * s;
+        const drawX = isNarrow ? listX - scaledW * 0.5 : listX - sp.padX * s;
+        const drawY = y - (sp.padY + sp.baseFont * 0.95) * s;
+        if (softAlpha > 0.015) {
+          ctx.save();
+          ctx.globalAlpha = alpha * softAlpha;
+          ctx.drawImage(sp.soft, drawX, drawY, scaledW, scaledH);
+          ctx.restore();
+        }
+        if (sharpAlpha > 0.015) {
+          ctx.save();
+          ctx.globalAlpha = alpha * sharpAlpha;
+          ctx.drawImage(sp.sharp, drawX, drawY, scaledW, scaledH);
+          ctx.restore();
+        }
         continue;
       }
 
       ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.textAlign = hidePlayer ? 'center' : 'left';
+      ctx.textAlign = isNarrow ? 'center' : 'left';
       this.setFont(ctx, family, fSize, 800, false, -fSize * 0.025);
 
       const syncMode = getSyncDisplayMode(track.syncTier);
@@ -2537,7 +2634,7 @@ export class LyricWallpaperEngine {
         }
 
         const { renderFont, spaceW, rawLineW, fitScale, words: wordMetrics } = meas;
-        let curX = hidePlayer ? listX - rawLineW * fitScale * 0.5 : listX;
+        let curX = isNarrow ? listX - rawLineW * fitScale * 0.5 : listX;
         ctx.textAlign = 'left';
 
         for (let wi = 0; wi < line.words.length; wi++) {
@@ -2667,7 +2764,7 @@ export class LyricWallpaperEngine {
           const tw = Math.min(maxListW, ctx.measureText(line.text).width);
           ctx.fillStyle = this.coverTheme.softHex;
           ctx.globalAlpha = 0.72;
-          const barLeft = hidePlayer ? listX - tw * 0.5 : listX;
+          const barLeft = isNarrow ? listX - tw * 0.5 : listX;
           ctx.fillRect(barLeft, y + 10, tw * lPct, 2);
         }
       }
@@ -3291,6 +3388,7 @@ export class LyricWallpaperEngine {
     ctx.scale(this.dpr, this.dpr);
 
     // 1. Minimal Obsidian-Black & Midnight-Blue Stage + Blurred Album Art + Atmospheric Mode
+    const useBlackAcrylicBg = settings.layout === 'aura' || settings.layout === 'square';
     drawBackgroundAtmosphere(
       ctx,
       w,
@@ -3305,7 +3403,8 @@ export class LyricWallpaperEngine {
       this.coverTheme,
       settings.coverTintStrength,
       this.blurredCover,
-      settings.showAlbumBackdrop
+      settings.showAlbumBackdrop,
+      useBlackAcrylicBg
     );
 
     // 2. Active lyric timing (when a track is loaded)
