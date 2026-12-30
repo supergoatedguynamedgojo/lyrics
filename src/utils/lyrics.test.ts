@@ -25,9 +25,11 @@ import {
   computeLensFlowSlot,
   computeSquareWordLayout,
   computeWordLensFocus,
+  groupWordsIntoLensRows,
   matchWordGlyph,
   partitionWordsIntoRows,
   selectLensWindowIndices,
+  selectLensWindowRows,
 } from './posterLayout';
 import { buildTrackFromRawLyrics, resolveTrackFromResponse } from './rawLyricsToTrack';
 import {
@@ -663,9 +665,39 @@ test('computeLensFlowSlot flows monotonically upward with sharp center focus and
   assert.ok(prev1.offsetYRatio < center.offsetYRatio);
   assert.ok(center.offsetYRatio < next1.offsetYRatio);
   assert.ok(next1.offsetYRatio < next2.offsetYRatio);
-  assert.ok(prev1.blurPx > 0 && next1.blurPx > 0);
+  assert.ok(prev1.blurPx >= 4.0 && next1.blurPx >= 4.0, 'Expected strong visible blur before and after active row');
   assert.ok(prev1.scale < 0.65 && next1.scale < 0.65);
   assert.ok(next2.caOffset > 0);
+});
+
+test('groupWordsIntoLensRows mixes 1-word and 2-word rows and selectLensWindowRows caps total words at 6', () => {
+  const mk = (text: string, role: 'normal' | 'hero' | 'boxed' = 'normal') => ({
+    word: { text, startMs: 0, endMs: 400, syllables: [] },
+    role,
+  });
+  const items = [
+    mk('in'),
+    mk('the'),
+    mk('midnight', 'hero'),
+    mk('we'),
+    mk('go'),
+    mk('slow', 'boxed'),
+    mk('tonight'),
+  ];
+  const rows = groupWordsIntoLensRows(items, 9);
+  assert.deepEqual(
+    rows.map((r) => r.map((x) => x.word.text)),
+    [['in', 'the'], ['midnight'], ['we', 'go'], ['slow'], ['tonight']]
+  );
+
+  // Window never exceeds 6 words total and always includes focusRowIdx
+  const counts = rows.map((r) => r.length);
+  for (let focus = 0; focus < counts.length; focus++) {
+    const win = selectLensWindowRows(counts, focus, 6);
+    assert.ok(focus >= win.start && focus < win.end);
+    const total = counts.slice(win.start, win.end).reduce((a, b) => a + b, 0);
+    assert.ok(total <= 6, `Expected <= 6 visible words, got ${total}`);
+  }
 });
 
 test('computeConstellationEdges connects primary singing chain plus secondary triangle chords', () => {

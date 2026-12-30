@@ -657,15 +657,112 @@ export function selectLensWindowIndices(
 }
 
 /**
+ * Groups consecutive words of a single lyric line into a natural mix of 1-word and 2-word Lens rows.
+ * Large words (`cleanLen >= 6`), `hero`, and `boxed` accent words stay solo (1 word per line);
+ * two consecutive small words pair up onto 1 line only if they comfortably fit together.
+ */
+export function groupWordsIntoLensRows<T extends { word: LyricWord; role: 'normal' | 'hero' | 'boxed' }>(
+  items: T[],
+  maxPairChars = 9
+): T[][] {
+  const rows: T[][] = [];
+  let i = 0;
+  while (i < items.length) {
+    const cur = items[i];
+    const next = i + 1 < items.length ? items[i + 1] : null;
+    if (next) {
+      const curLen = cleanWordToken(cur.word.text).length;
+      const nextLen = cleanWordToken(next.word.text).length;
+      const curCanPair = cur.role === 'normal' && curLen > 0 && curLen <= 5;
+      const nextCanPair = next.role === 'normal' && nextLen > 0 && nextLen <= 5;
+      if (curCanPair && nextCanPair && curLen + nextLen <= maxPairChars) {
+        rows.push([cur, next]);
+        i += 2;
+        continue;
+      }
+    }
+    rows.push([cur]);
+    i += 1;
+  }
+  return rows;
+}
+
+/**
+ * Selects a contiguous slice of Lens rows around `focusRowIdx` containing at most `maxWords` (default 6)
+ * words total, always keeping the active row visible and balancing past rows above + upcoming rows below.
+ */
+export function selectLensWindowRows(
+  rowWordCounts: number[],
+  focusRowIdx: number,
+  maxWords = 6
+): { start: number; end: number } {
+  const totalRows = rowWordCounts.length;
+  if (totalRows === 0) return { start: 0, end: 0 };
+  const cap = Math.max(1, Math.min(6, maxWords));
+  const clamped = Math.max(0, Math.min(totalRows - 1, Math.round(focusRowIdx)));
+
+  let start = clamped;
+  let end = clamped + 1;
+  let wordSum = rowWordCounts[clamped] ?? 1;
+
+  // Alternate expanding upward (1-2 past rows) and downward (upcoming rows) within the 6-word cap
+  let pastAdded = 0;
+  let canUp = start > 0;
+  let canDown = end < totalRows;
+  while ((canUp || canDown) && wordSum < cap) {
+    let progressed = false;
+    // Prefer 1 past row first, then expand below, then add another past row if space allows
+    const tryUp = (pastAdded < 1 || !canDown) && canUp;
+    if (tryUp) {
+      const c = rowWordCounts[start - 1] ?? 1;
+      if (wordSum + c <= cap) {
+        start -= 1;
+        wordSum += c;
+        pastAdded += 1;
+        progressed = true;
+      } else {
+        canUp = false;
+      }
+    }
+    if (wordSum < cap && canDown) {
+      const c = rowWordCounts[end] ?? 1;
+      if (wordSum + c <= cap) {
+        end += 1;
+        wordSum += c;
+        progressed = true;
+      } else {
+        canDown = false;
+      }
+    }
+    if (!progressed && !tryUp && canUp) {
+      const c = rowWordCounts[start - 1] ?? 1;
+      if (wordSum + c <= cap) {
+        start -= 1;
+        wordSum += c;
+        pastAdded += 1;
+        progressed = true;
+      } else {
+        canUp = false;
+      }
+    }
+    if (!progressed) break;
+    canUp = canUp && start > 0;
+    canDown = canDown && end < totalRows;
+  }
+
+  return { start, end };
+}
+
+/**
  * Computes smooth vertical flow kinematics for the stacked Lens word stream.
- * `delta` is (wordGlobalIndex - smoothScrollIndex): negative moves UP (past), positive enters from BELOW (upcoming).
+ * `delta` is (rowIndex - smoothScrollRow): negative moves UP (past), positive enters from BELOW (upcoming).
  */
 export function computeLensFlowSlot(delta: number, isIntro: boolean): LensFlowSlot {
   const absD = Math.abs(delta);
-  // Smooth continuous scale curve: center word = 1.0x, ±1 ≈ 0.50x, ±2 ≈ 0.35x, ±3 ≈ 0.25x
+  // Smooth continuous scale curve: center row = 1.0x, ±1 ≈ 0.50x, ±2 ≈ 0.35x, ±3 ≈ 0.25x
   const scale = Math.max(0.24, Math.min(1.0, 1 / (1 + Math.pow(absD, 1.18) * 0.98)));
 
-  // Non-linear monotonic vertical packing so ±1 neighbors hug the huge focal word cleanly without colliding
+  // Non-linear monotonic vertical packing so ±1 neighbors hug the huge focal row cleanly without colliding
   const sign = delta >= 0 ? 1 : -1;
   const offsetYRatio =
     sign *
@@ -676,24 +773,25 @@ export function computeLensFlowSlot(delta: number, isIntro: boolean): LensFlowSl
         : 1.54 + (absD - 2) * 0.44);
 
   if (isIntro) {
-    const blurPx = absD < 0.08 ? 0 : Math.min(4.2, absD * 1.45);
-    const opacity = Math.max(0.16, 0.92 - absD * 0.24);
-    return { offsetYRatio, scale, blurPx, opacity, caOffset: Math.min(1.6, blurPx * 0.25) };
+    const blurPx = absD < 0.08 ? 0 : Math.min(7.5, 1.2 + absD * 2.8);
+    const opacity = Math.max(0.18, 0.94 - absD * 0.22);
+    return { offsetYRatio, scale, blurPx, opacity, caOffset: Math.min(2.2, blurPx * 0.32) };
   }
 
+  // Distinct optical depth-of-field blur on EVERY word before and after the current focal row
   const blurPx =
-    absD < 0.07
+    absD < 0.06
       ? 0
       : delta < 0
-        ? Math.min(5.6, 0.65 + (absD - 0.07) * 2.05)
-        : Math.min(7.2, 0.8 + (absD - 0.07) * 2.45);
+        ? Math.min(13.5, 1.4 + (absD - 0.06) * 4.1)
+        : Math.min(14.5, 1.6 + (absD - 0.06) * 4.5);
 
   const opacity =
-    absD < 0.07
+    absD < 0.06
       ? 1.0
-      : Math.max(0, Math.min(0.95, 1.0 - Math.pow(absD / 3.05, 0.82) * 0.96));
+      : Math.max(0, Math.min(0.92, 1.0 - Math.pow(absD / 3.15, 0.85) * 0.92));
 
-  const caOffset = blurPx >= 0.8 ? Math.min(2.6, blurPx * 0.36) : 0;
+  const caOffset = blurPx >= 0.8 ? Math.min(3.0, blurPx * 0.26) : 0;
   return { offsetYRatio, scale, blurPx, opacity, caOffset };
 }
 

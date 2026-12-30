@@ -16,8 +16,9 @@ import {
   computeLensFlowSlot,
   computeSquareWordLayout,
   computeWordLensFocus,
+  groupWordsIntoLensRows,
   matchWordGlyph,
-  selectLensWindowIndices,
+  selectLensWindowRows,
   type ConstellationEdge,
   type ConstellationWordNode,
   type LensFocusState,
@@ -360,18 +361,21 @@ export class LyricWallpaperEngine {
   private cachedConstellationNodes: ConstellationWordNode[] = [];
   private cachedConstellationEdges: ConstellationEdge[] = [];
 
-  // Smooth vertical Lens flow state (max 6 words visible at once)
+  // Smooth vertical Lens flow state (mix of 1-word and 2-word rows, max 6 words visible at once)
   private lensScrollFloat = 0;
   private lensScrollTrackId = '';
   private cachedLensStreamKey = '';
-  private cachedLensStream: {
-    globalIndex: number;
-    lineIndex: number;
-    line: LyricLine;
-    wordIndex: number;
-    word: LyricWord;
-    role: 'normal' | 'hero' | 'boxed';
-    glyph: WordGlyphKind | null;
+  private cachedLensRows: {
+    rowIndex: number;
+    words: {
+      globalIndex: number;
+      lineIndex: number;
+      line: LyricLine;
+      wordIndex: number;
+      word: LyricWord;
+      role: 'normal' | 'hero' | 'boxed';
+      glyph: WordGlyphKind | null;
+    }[];
   }[] = [];
 
   private lensWordSpriteCache = new Map<
@@ -1303,40 +1307,48 @@ export class LyricWallpaperEngine {
   }
 
   /**
-   * Builds (and caches) a flat track-wide word stream for the continuous vertical Lens stack.
+   * Builds (and caches) a flat track-wide list of mixed 1-word & 2-word Lens rows.
+   * Large words / hero / boxed words stay 1 word per line; consecutive small words pair up when they fit.
    */
-  private getLensFlowStream(track: SongTrack) {
+  private getLensFlowRows(track: SongTrack) {
     const key = `${track.id}|${track.lines.length}|${track.lines[0]?.text ?? ''}|${track.lines[track.lines.length - 1]?.text ?? ''}`;
-    if (key === this.cachedLensStreamKey && this.cachedLensStream.length > 0) {
-      return this.cachedLensStream;
+    if (key === this.cachedLensStreamKey && this.cachedLensRows.length > 0) {
+      return this.cachedLensRows;
     }
     this.cachedLensStreamKey = key;
-    const stream: typeof this.cachedLensStream = [];
+    const rows: typeof this.cachedLensRows = [];
     let gIdx = 0;
     for (let li = 0; li < track.lines.length; li++) {
       const line = track.lines[li];
       const roles = assignWordRoles(line.words, true);
-      for (let wi = 0; wi < line.words.length; wi++) {
-        const word = line.words[wi];
+      const lineItems = line.words.map((word, wi) => {
         const r = roles[wi];
-        stream.push({
+        return {
           globalIndex: gIdx++,
           lineIndex: li,
           line,
           wordIndex: wi,
           word,
-          role: r === 'boxed' ? 'boxed' : r === 'hero' ? 'hero' : 'normal',
+          role: (r === 'boxed' ? 'boxed' : r === 'hero' ? 'hero' : 'normal') as
+            | 'normal'
+            | 'hero'
+            | 'boxed',
           glyph: matchWordGlyph(word.text),
-        });
+        };
+      });
+      const grouped = groupWordsIntoLensRows(lineItems, 9);
+      for (const words of grouped) {
+        rows.push({ rowIndex: rows.length, words });
       }
     }
-    this.cachedLensStream = stream;
-    return stream;
+    this.cachedLensRows = rows;
+    return rows;
   }
 
   /**
    * Renders a blurred out-of-focus vertical Lens flow word (with subtle CA fringe,
    * solid tilted badge block, and vector glyph) once into a tight offscreen sprite.
+   * Includes a multi-pass soft-blur fallback if ctx.filter is unavailable.
    */
   private getLensFlowSprite(
     text: string,
@@ -1352,11 +1364,11 @@ export class LyricWallpaperEngine {
     const fKey = Math.max(18, Math.round(fontSize / 2) * 2);
     const caKey = Math.round(caOffset * 4);
     const [lr, lg, lb] = rgb;
-    const key = `lf|${text}|${role}|${glyph ?? ''}|${fKey}|${family}|${blurQuant}|${caKey}|${isPast ? 1 : 0}|${lr},${lg},${lb}`;
+    const key = `lf2|${text}|${role}|${glyph ?? ''}|${fKey}|${family}|${blurQuant}|${caKey}|${isPast ? 1 : 0}|${lr},${lg},${lb}`;
     const hit = this.lensFlowSpriteCache.get(key);
     if (hit) return hit;
 
-    if (this.lensFlowSpriteCache.size >= 84) {
+    if (this.lensFlowSpriteCache.size >= 96) {
       const oldest = this.lensFlowSpriteCache.keys().next().value;
       if (oldest) this.lensFlowSpriteCache.delete(oldest);
     }
@@ -1370,7 +1382,7 @@ export class LyricWallpaperEngine {
 
     const glyphSpace = glyph ? fKey * 0.64 : 0;
     const badgePadX = role === 'boxed' ? fKey * 0.2 : 0;
-    const pad = Math.ceil(blurQuant * 2.5 + caOffset + fKey * 0.26 + 10);
+    const pad = Math.ceil(blurQuant * 2.6 + caOffset + fKey * 0.26 + 12);
     const totalW = Math.ceil(textW + glyphSpace + badgePadX * 2 + pad * 2);
     const totalH = Math.ceil(fKey * 1.45 + pad * 2);
     const scale = Math.min(1.4, Math.max(1, this.dpr * 0.72));
@@ -1430,7 +1442,7 @@ export class LyricWallpaperEngine {
             );
           }
         } else {
-          // Subtle chromatic aberration fringe matching Image 1 optical lens softness
+          // Subtle chromatic aberration fringe matching Image 1 optical lens bokeh
           if (caOffset > 0.25) {
             rCtx.save();
             rCtx.globalCompositeOperation = 'screen';
@@ -1465,9 +1477,23 @@ export class LyricWallpaperEngine {
       sCtx.scale(scale, scale);
       if (this.supportsFilter && blurQuant > 0.1) {
         sCtx.filter = `blur(${blurQuant.toFixed(1)}px)`;
+        sCtx.drawImage(raw, 0, 0, totalW, totalH);
+        sCtx.filter = 'none';
+      } else if (blurQuant > 0.1) {
+        // Software multi-tap radial blur fallback for engines without Canvas2D filter support
+        const taps = 8;
+        const r = Math.min(10, blurQuant * 0.62);
+        sCtx.globalAlpha = 0.22;
+        sCtx.drawImage(raw, 0, 0, totalW, totalH);
+        sCtx.globalAlpha = 0.14;
+        for (let i = 0; i < taps; i++) {
+          const a = (i * Math.PI * 2) / taps;
+          sCtx.drawImage(raw, Math.cos(a) * r, Math.sin(a) * r, totalW, totalH);
+        }
+        sCtx.globalAlpha = 1;
+      } else {
+        sCtx.drawImage(raw, 0, 0, totalW, totalH);
       }
-      sCtx.drawImage(raw, 0, 0, totalW, totalH);
-      if (this.supportsFilter) sCtx.filter = 'none';
     }
 
     const entry = {
@@ -1483,9 +1509,9 @@ export class LyricWallpaperEngine {
 
   /**
    * Layout 4 (Lens — Image 1 style): Smooth vertical flowing word stream (~140% larger scale).
-   * Shows at most 6 words at once; every word glides smoothly upward into razor-sharp optical focus
-   * with depth-of-field blur, subtle chromatic aberration, solid accent badges, icons, and exact
-   * syllable/word highlighting.
+   * Mixes 1-word rows (for large/hero/boxed words) and 2-word rows (when two small words fit),
+   * showing at most 6 words total at once. Applies strong optical bokeh blur to EVERY word
+   * before and after the current active word (including non-active sibling words on 2-word rows).
    */
   private renderLensFlow(
     ctx: CanvasRenderingContext2D,
@@ -1498,49 +1524,56 @@ export class LyricWallpaperEngine {
     w: number,
     h: number
   ): { hasFrontier: boolean; fx: number; fy: number; lh: number } {
-    const stream = this.getLensFlowStream(track);
-    if (stream.length === 0) {
+    const rows = this.getLensFlowRows(track);
+    if (rows.length === 0) {
       return { hasFrontier: false, fx: w * 0.5, fy: h * 0.5, lh: 80 };
     }
 
     const syncMode = getSyncDisplayMode(track.syncTier);
     const isIntro = activeIndex === -1;
 
-    // Locate target focal word across the entire track stream
-    let focusGlobalIdx = 0;
+    // Locate active word & active row across the track's grouped Lens rows
+    let focusRowIdx = 0;
+    let activeWordGlobalIdx = -1;
+    let focusWordGlobalIdx = 0;
     if (!isIntro) {
-      const hit = stream.findIndex(
-        (it) => adjustedMs >= it.word.startMs && adjustedMs < it.word.endMs
-      );
-      if (hit >= 0) {
-        focusGlobalIdx = hit;
-      } else {
-        let lastStarted = 0;
-        for (let i = 0; i < stream.length; i++) {
-          if (adjustedMs >= stream[i].word.startMs) lastStarted = i;
-          else break;
+      let found = false;
+      for (let ri = 0; ri < rows.length; ri++) {
+        for (const item of rows[ri].words) {
+          if (adjustedMs >= item.word.startMs && adjustedMs < item.word.endMs) {
+            focusRowIdx = ri;
+            activeWordGlobalIdx = item.globalIndex;
+            focusWordGlobalIdx = item.globalIndex;
+            found = true;
+            break;
+          }
+          if (adjustedMs >= item.word.startMs) {
+            focusRowIdx = ri;
+            focusWordGlobalIdx = item.globalIndex;
+          }
         }
-        focusGlobalIdx = lastStarted;
+        if (found) break;
       }
     }
 
     // Smooth upward glide (snap instantly on track change or large scrub jump)
     if (
       this.lensScrollTrackId !== track.id ||
-      Math.abs(focusGlobalIdx - this.lensScrollFloat) > 6
+      Math.abs(focusRowIdx - this.lensScrollFloat) > 5
     ) {
       this.lensScrollTrackId = track.id;
-      this.lensScrollFloat = focusGlobalIdx;
+      this.lensScrollFloat = focusRowIdx;
     } else {
       const followRate = this.reducedMotion ? 1 : 1 - Math.exp(-dt * 10.5);
-      this.lensScrollFloat += (focusGlobalIdx - this.lensScrollFloat) * followRate;
+      this.lensScrollFloat += (focusRowIdx - this.lensScrollFloat) * followRate;
     }
 
-    // Select at most 6 words centered around the smooth scroll position
-    const win = selectLensWindowIndices(stream.length, this.lensScrollFloat, 6);
-    const visible = stream.slice(win.start, win.end);
+    // Select at most 6 WORDS total centered around the smooth scroll row
+    const counts = rows.map((r) => r.words.length);
+    const win = selectLensWindowRows(counts, this.lensScrollFloat, 6);
+    const visibleRows = rows.slice(win.start, win.end);
 
-    // ~140% larger focal typography so the active word commands the stage like Image 1
+    // ~140% larger focal typography so the active row commands the stage like Image 1
     const baseFocal =
       Math.max(66, Math.min(208, Math.min(w * 0.18, h * 0.285))) *
       Math.max(0.75, Math.min(1.25, settings.manualWordScale));
@@ -1555,11 +1588,11 @@ export class LyricWallpaperEngine {
     const lb = Math.round(cb * 0.42 + 255 * 0.58);
     const accentHex = `rgb(${lr}, ${lg}, ${lb})`;
 
-    // Sort back-to-front so blurred neighbors stay cleanly behind the sharp center word
-    const ordered = [...visible].sort(
+    // Sort back-to-front so blurred rows stay cleanly behind the sharp focal row
+    const orderedRows = [...visibleRows].sort(
       (a, b) =>
-        Math.abs(b.globalIndex - this.lensScrollFloat) -
-        Math.abs(a.globalIndex - this.lensScrollFloat)
+        Math.abs(b.rowIndex - this.lensScrollFloat) -
+        Math.abs(a.rowIndex - this.lensScrollFloat)
     );
 
     let hasFrontier = false;
@@ -1567,327 +1600,357 @@ export class LyricWallpaperEngine {
     let fy = centerY;
     let lh = baseFocal;
 
-    for (const item of ordered) {
-      const delta = item.globalIndex - this.lensScrollFloat;
+    for (const row of orderedRows) {
+      const delta = row.rowIndex - this.lensScrollFloat;
       const slot = computeLensFlowSlot(delta, isIntro);
       if (slot.opacity <= 0.02) continue;
 
-      let fontSize = Math.max(20, baseFocal * slot.scale);
-      const isBoxed = item.role === 'boxed';
-      const weight = isBoxed ? 900 : 800;
-      const italic = isBoxed;
-      const ls = -fontSize * 0.036;
-
-      // Auto-fit extra-long words cleanly inside 84% of viewport width
-      this.setFont(ctx, family, fontSize, weight, italic, ls);
-      const rawTextW = ctx.measureText(item.word.text).width;
-      const glyphSpaceRaw = item.glyph ? fontSize * 0.64 : 0;
-      const badgePadRaw = isBoxed ? fontSize * 0.4 : 0;
+      const isPair = row.words.length === 2;
+      // Give 2-word rows slightly balanced scale so both small words sit crisply side by side
+      let fontSize = Math.max(20, baseFocal * slot.scale * (isPair ? 0.84 : 1.0));
+      const gapRatio = 0.28;
       const maxAllowedW = w * 0.84;
-      if (rawTextW + glyphSpaceRaw + badgePadRaw > maxAllowedW) {
-        const fit = maxAllowedW / Math.max(1, rawTextW + glyphSpaceRaw + badgePadRaw);
-        fontSize = Math.max(18, fontSize * fit);
+
+      // Measure full row width and auto-fit cleanly inside 84% of viewport width
+      const measureItemTotal = (it: (typeof row.words)[number], fs: number) => {
+        const isBx = it.role === 'boxed';
+        this.setFont(ctx, family, fs, isBx ? 900 : 800, isBx, -fs * 0.036);
+        const tw = ctx.measureText(it.word.text).width;
+        const gs = it.glyph ? fs * 0.62 : 0;
+        const bp = isBx ? fs * 0.4 : 0;
+        return { tw, gs, bp, total: tw + gs + bp };
+      };
+
+      const rawMetrics = row.words.map((it) => measureItemTotal(it, fontSize));
+      const rawGap = isPair ? fontSize * gapRatio : 0;
+      const rawRowW = rawMetrics.reduce((s, m) => s + m.total, 0) + rawGap;
+      if (rawRowW > maxAllowedW) {
+        fontSize = Math.max(18, fontSize * (maxAllowedW / Math.max(1, rawRowW)));
       }
       this.clearLetterSpacing(ctx);
 
+      const metrics = row.words.map((it) => measureItemTotal(it, fontSize));
+      this.clearLetterSpacing(ctx);
+      const gap = isPair ? fontSize * gapRatio : 0;
+      const rowTotalW = metrics.reduce((s, m) => s + m.total, 0) + gap;
       const drawY = centerY + slot.offsetYRatio * baseFocal;
-      const isPast = delta < 0;
+      const isRowPast = delta < 0;
 
-      // FAST PATH: Cached blurred offscreen sprite for out-of-focus neighbors
-      if (slot.blurPx >= 0.5) {
-        const blurQuant = Math.max(0.5, Math.round(slot.blurPx * 2) / 2);
-        const sp = this.getLensFlowSprite(
-          item.word.text,
-          item.role,
-          item.glyph,
-          fontSize,
-          family,
-          blurQuant,
-          slot.caOffset,
-          isPast,
-          [lr, lg, lb]
-        );
-        ctx.save();
-        ctx.globalAlpha = slot.opacity;
-        ctx.drawImage(
-          sp.canvas,
-          centerX - sp.anchorX,
-          drawY - sp.anchorY,
-          sp.drawW,
-          sp.drawH
-        );
-        ctx.restore();
-        continue;
-      }
+      let cursorX = centerX - rowTotalW * 0.5;
+      for (let wi = 0; wi < row.words.length; wi++) {
+        const item = row.words[wi];
+        const m = metrics[wi];
+        const slotCenterX = cursorX + m.total * 0.5;
+        cursorX += m.total + gap;
 
-      // SHARP FOCAL PATH: Render directly at crisp native DPR with exact syllable/word highlighting
-      const finalLs = -fontSize * 0.036;
-      this.setFont(ctx, family, fontSize, weight, italic, finalLs);
-      ctx.textAlign = 'left';
-      const textW = ctx.measureText(item.word.text).width;
-      const glyphSpace = item.glyph ? fontSize * 0.62 : 0;
-      const badgePadX = isBoxed ? fontSize * 0.2 : 0;
-      const glyphOnLeft = Boolean(item.glyph && !isBoxed);
-      const contentW = textW + glyphSpace + badgePadX * 2;
-      const leftX = centerX - contentW * 0.5;
-      const wordX = leftX + (glyphOnLeft ? glyphSpace : 0) + badgePadX;
-      const baselineY = drawY + fontSize * 0.34;
+        const isWordFocused =
+          !isIntro &&
+          syncMode !== 'line' &&
+          (activeWordGlobalIdx >= 0
+            ? item.globalIndex === activeWordGlobalIdx
+            : item.globalIndex === focusWordGlobalIdx);
 
-      const wState = computeWordState(item.word, adjustedMs);
-      const lineState = computeLineState(item.line, adjustedMs);
-      const isActWord =
-        !isIntro && (syncMode === 'line' ? lineState.state === 'active' : wState.state === 'active');
+        // Determine per-word blur:
+        // - Non-active rows: strong unmistakable bokeh blur from `slot.blurPx`
+        // - 2-word active row: non-current sibling word (before OR after active word) gets clear soft blur!
+        const isSiblingBlurred =
+          !isIntro && syncMode !== 'line' && isPair && slot.blurPx < 0.5 && !isWordFocused;
+        const wordBlurPx = isSiblingBlurred ? 3.8 : slot.blurPx;
+        const wordCaOffset = isSiblingBlurred ? 1.4 : slot.caOffset;
+        const wordOpacity = isSiblingBlurred ? 0.58 : slot.opacity;
+        const wordIsPast = isRowPast || item.globalIndex < (activeWordGlobalIdx >= 0 ? activeWordGlobalIdx : focusWordGlobalIdx);
 
-      ctx.save();
-      ctx.globalAlpha = slot.opacity;
-
-      // Subtle optical shadow glow behind the focal word
-      if (isActWord && !isBoxed) {
-        ctx.save();
-        ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.36)`;
-        ctx.shadowBlur = Math.max(18, fontSize * 0.2);
-        ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.25)`;
-        ctx.fillText(item.word.text, wordX, baselineY);
-        ctx.restore();
-      }
-
-      if (isBoxed) {
-        ctx.save();
-        ctx.translate(wordX + textW * 0.5, drawY);
-        ctx.rotate(0.024);
-        ctx.transform(1, 0, -0.05, 1, 0, 0);
-        if (isActWord) {
-          ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.52)`;
-          ctx.shadowBlur = 24;
-        }
-        ctx.fillStyle = accentHex;
-        drawRoundedRect(
-          ctx,
-          -textW * 0.5 - badgePadX,
-          -fontSize * 0.52,
-          textW + badgePadX * 2,
-          fontSize * 1.06,
-          Math.max(6, fontSize * 0.08)
-        );
-        ctx.fill();
-        ctx.shadowBlur = 0;
-
-        const localLeft = -textW * 0.5;
-        if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
-          const sWidths = item.word.syllables.map((s) =>
-            Math.max(1, ctx.measureText(s.text).width)
+        // FAST PATH: Cached blurred offscreen sprite for EVERY word before/after the active word
+        if (wordBlurPx >= 0.45) {
+          const blurQuant = Math.max(1.0, Math.round(wordBlurPx * 2) / 2);
+          const sp = this.getLensFlowSprite(
+            item.word.text,
+            item.role,
+            item.glyph,
+            fontSize,
+            family,
+            blurQuant,
+            wordCaOffset,
+            wordIsPast,
+            [lr, lg, lb]
           );
-          const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
-          const lastSi = item.word.syllables.length - 1;
-          let sx = localLeft;
-          for (let si = 0; si < item.word.syllables.length; si++) {
-            const s = item.word.syllables[si];
-            const sw = (sWidths[si] / sSum) * textW;
-            const sState = computeSyllableState(s, adjustedMs);
-            const padL = si === 0 ? 3 : 0;
-            const padR = si === lastSi ? 3 : 0;
+          ctx.save();
+          ctx.globalAlpha = wordOpacity;
+          ctx.drawImage(
+            sp.canvas,
+            slotCenterX - sp.anchorX,
+            drawY - sp.anchorY,
+            sp.drawW,
+            sp.drawH
+          );
+          ctx.restore();
+          continue;
+        }
 
-            if (sState.state === 'active') {
-              ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+        // SHARP FOCAL PATH: Render active word directly at crisp native DPR with exact syllable/word highlight
+        const isBoxed = item.role === 'boxed';
+        const weight = isBoxed ? 900 : 800;
+        const italic = isBoxed;
+        const finalLs = -fontSize * 0.036;
+        this.setFont(ctx, family, fontSize, weight, italic, finalLs);
+        ctx.textAlign = 'left';
+        const textW = m.tw;
+        const glyphSpace = m.gs;
+        const badgePadX = isBoxed ? fontSize * 0.2 : 0;
+        const glyphOnLeft = Boolean(item.glyph && !isBoxed);
+        const leftX = slotCenterX - m.total * 0.5;
+        const wordX = leftX + (glyphOnLeft ? glyphSpace : 0) + badgePadX;
+        const baselineY = drawY + fontSize * 0.34;
+
+        const wState = computeWordState(item.word, adjustedMs);
+        const lineState = computeLineState(item.line, adjustedMs);
+        const isActWord =
+          !isIntro && (syncMode === 'line' ? lineState.state === 'active' : wState.state === 'active');
+
+        ctx.save();
+        ctx.globalAlpha = wordOpacity;
+
+        if (isActWord && !isBoxed) {
+          ctx.save();
+          ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.36)`;
+          ctx.shadowBlur = Math.max(18, fontSize * 0.2);
+          ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.25)`;
+          ctx.fillText(item.word.text, wordX, baselineY);
+          ctx.restore();
+        }
+
+        if (isBoxed) {
+          ctx.save();
+          ctx.translate(wordX + textW * 0.5, drawY);
+          ctx.rotate(0.024);
+          ctx.transform(1, 0, -0.05, 1, 0, 0);
+          if (isActWord) {
+            ctx.shadowColor = `rgba(${lr}, ${lg}, ${lb}, 0.52)`;
+            ctx.shadowBlur = 24;
+          }
+          ctx.fillStyle = accentHex;
+          drawRoundedRect(
+            ctx,
+            -textW * 0.5 - badgePadX,
+            -fontSize * 0.52,
+            textW + badgePadX * 2,
+            fontSize * 1.06,
+            Math.max(6, fontSize * 0.08)
+          );
+          ctx.fill();
+          ctx.shadowBlur = 0;
+
+          const localLeft = -textW * 0.5;
+          if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
+            const sWidths = item.word.syllables.map((s) =>
+              Math.max(1, ctx.measureText(s.text).width)
+            );
+            const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
+            const lastSi = item.word.syllables.length - 1;
+            let sx = localLeft;
+            for (let si = 0; si < item.word.syllables.length; si++) {
+              const s = item.word.syllables[si];
+              const sw = (sWidths[si] / sSum) * textW;
+              const sState = computeSyllableState(s, adjustedMs);
+              const padL = si === 0 ? 3 : 0;
+              const padR = si === lastSi ? 3 : 0;
+
+              if (sState.state === 'active') {
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+                drawRoundedRect(
+                  ctx,
+                  sx - (si === 0 ? 2 : 0),
+                  -fontSize * 0.44,
+                  sw + (si === 0 ? 2 : 0) + (si === lastSi ? 2 : 0),
+                  fontSize * 0.92,
+                  Math.max(4, fontSize * 0.07)
+                );
+                ctx.fill();
+                ctx.fillStyle = '#050814';
+                ctx.fillRect(sx, fontSize * 0.4, sw, Math.max(3, fontSize * 0.055));
+
+                hasFrontier = true;
+                fx = wordX + textW * 0.5 + sx + sw * sState.progress;
+                fy = baselineY;
+                lh = fontSize;
+              }
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(sx - padL, -fontSize * 0.65, sw + padL + padR, fontSize * 1.35);
+              ctx.clip();
+              ctx.fillStyle = sState.state === 'upcoming' ? 'rgba(5, 8, 20, 0.36)' : '#050814';
+              ctx.fillText(item.word.text, localLeft, fontSize * 0.34);
+              ctx.restore();
+              sx += sw;
+            }
+          } else {
+            if (!isIntro && syncMode === 'word' && isActWord) {
+              ctx.fillStyle = 'rgba(255, 255, 255, 0.46)';
               drawRoundedRect(
                 ctx,
-                sx - (si === 0 ? 2 : 0),
+                localLeft - 4,
                 -fontSize * 0.44,
-                sw + (si === 0 ? 2 : 0) + (si === lastSi ? 2 : 0),
+                textW + 8,
                 fontSize * 0.92,
-                Math.max(4, fontSize * 0.07)
+                Math.max(5, fontSize * 0.08)
               );
               ctx.fill();
               ctx.fillStyle = '#050814';
-              ctx.fillRect(sx, fontSize * 0.4, sw, Math.max(3, fontSize * 0.055));
-
+              ctx.fillRect(localLeft, fontSize * 0.4, textW, Math.max(3, fontSize * 0.055));
               hasFrontier = true;
-              fx = wordX + textW * 0.5 + sx + sw * sState.progress;
+              fx = wordX + textW * wState.progress;
               fy = baselineY;
               lh = fontSize;
             }
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(sx - padL, -fontSize * 0.65, sw + padL + padR, fontSize * 1.35);
-            ctx.clip();
-            ctx.fillStyle = sState.state === 'upcoming' ? 'rgba(5, 8, 20, 0.36)' : '#050814';
+            ctx.fillStyle =
+              !isIntro && syncMode === 'word' && wState.state === 'upcoming'
+                ? 'rgba(5, 8, 20, 0.38)'
+                : '#050814';
             ctx.fillText(item.word.text, localLeft, fontSize * 0.34);
-            ctx.restore();
-            sx += sw;
+          }
+          ctx.restore();
+
+          if (item.glyph) {
+            drawWordGlyph(
+              ctx,
+              item.glyph,
+              wordX + textW + badgePadX + fontSize * 0.38,
+              drawY,
+              fontSize * 0.3,
+              accentHex,
+              '#040712'
+            );
           }
         } else {
-          if (!isIntro && syncMode === 'word' && isActWord) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.46)';
-            drawRoundedRect(
-              ctx,
-              localLeft - 4,
-              -fontSize * 0.44,
-              textW + 8,
-              fontSize * 0.92,
-              Math.max(5, fontSize * 0.08)
+          // Non-boxed commanding focal word (or active word inside a 2-word row)
+          if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
+            const sWidths = item.word.syllables.map((s) =>
+              Math.max(1, ctx.measureText(s.text).width)
             );
-            ctx.fill();
-            ctx.fillStyle = '#050814';
-            ctx.fillRect(localLeft, fontSize * 0.4, textW, Math.max(3, fontSize * 0.055));
-            hasFrontier = true;
-            fx = wordX + textW * wState.progress;
-            fy = baselineY;
-            lh = fontSize;
-          }
-          ctx.fillStyle =
-            !isIntro && syncMode === 'word' && wState.state === 'upcoming'
-              ? 'rgba(5, 8, 20, 0.38)'
-              : '#050814';
-          ctx.fillText(item.word.text, localLeft, fontSize * 0.34);
-        }
-        ctx.restore();
+            const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
+            const lastSi = item.word.syllables.length - 1;
+            let sx = wordX;
 
-        if (item.glyph) {
-          drawWordGlyph(
-            ctx,
-            item.glyph,
-            wordX + textW + badgePadX + fontSize * 0.38,
-            drawY,
-            fontSize * 0.3,
-            accentHex,
-            '#040712'
-          );
-        }
-      } else {
-        // Non-boxed commanding focal word (like "down" in Image 1)
-        if (!isIntro && syncMode === 'syllable' && item.word.syllables.length > 0) {
-          const sWidths = item.word.syllables.map((s) =>
-            Math.max(1, ctx.measureText(s.text).width)
-          );
-          const sSum = sWidths.reduce((a, b) => a + b, 0) || 1;
-          const lastSi = item.word.syllables.length - 1;
-          let sx = wordX;
+            ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.52)`;
+            ctx.fillText(item.word.text, wordX, baselineY);
 
-          // Base soft face
-          ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.52)`;
-          ctx.fillText(item.word.text, wordX, baselineY);
+            for (let si = 0; si < item.word.syllables.length; si++) {
+              const s = item.word.syllables[si];
+              const sw = (sWidths[si] / sSum) * textW;
+              const sState = computeSyllableState(s, adjustedMs);
+              if (sState.state === 'upcoming') {
+                sx += sw;
+                continue;
+              }
+              const padL = si === 0 ? 4 : 0;
+              const padR = si === lastSi ? 4 : 0;
 
-          for (let si = 0; si < item.word.syllables.length; si++) {
-            const s = item.word.syllables[si];
-            const sw = (sWidths[si] / sSum) * textW;
-            const sState = computeSyllableState(s, adjustedMs);
-            if (sState.state === 'upcoming') {
+              if (sState.state === 'active') {
+                ctx.save();
+                ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.28)`;
+                drawRoundedRect(
+                  ctx,
+                  sx - (si === 0 ? 3 : 0),
+                  baselineY - fontSize * 0.88,
+                  sw + (si === 0 ? 3 : 0) + (si === lastSi ? 3 : 0),
+                  fontSize * 1.06,
+                  Math.max(6, fontSize * 0.1)
+                );
+                ctx.fill();
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(sx - padL, baselineY - fontSize * 1.15, sw + padL + padR, fontSize * 1.55);
+                ctx.clip();
+                ctx.shadowColor = accentHex;
+                ctx.shadowBlur = Math.max(14, fontSize * 0.16);
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillText(item.word.text, wordX, baselineY);
+                ctx.restore();
+
+                const uH = Math.max(3, fontSize * 0.048);
+                ctx.shadowColor = accentHex;
+                ctx.shadowBlur = 12;
+                ctx.fillStyle = '#FFFFFF';
+                drawRoundedRect(ctx, sx, baselineY + Math.max(6, fontSize * 0.1), sw, uH, uH * 0.5);
+                ctx.fill();
+                ctx.restore();
+
+                hasFrontier = true;
+                fx = sx + sw * sState.progress;
+                fy = baselineY;
+                lh = fontSize;
+              } else {
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(sx - padL, baselineY - fontSize * 1.15, sw + padL + padR, fontSize * 1.55);
+                ctx.clip();
+                ctx.fillStyle = accentHex;
+                ctx.fillText(item.word.text, wordX, baselineY);
+                ctx.restore();
+              }
               sx += sw;
-              continue;
             }
-            const padL = si === 0 ? 4 : 0;
-            const padR = si === lastSi ? 4 : 0;
-
-            if (sState.state === 'active') {
+          } else if (!isIntro && syncMode === 'word') {
+            if (wState.state === 'active') {
               ctx.save();
-              ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.28)`;
+              ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.24)`;
               drawRoundedRect(
                 ctx,
-                sx - (si === 0 ? 3 : 0),
+                wordX - 6,
                 baselineY - fontSize * 0.88,
-                sw + (si === 0 ? 3 : 0) + (si === lastSi ? 3 : 0),
+                textW + 12,
                 fontSize * 1.06,
-                Math.max(6, fontSize * 0.1)
+                Math.max(8, fontSize * 0.11)
               );
               ctx.fill();
 
-              ctx.save();
-              ctx.beginPath();
-              ctx.rect(sx - padL, baselineY - fontSize * 1.15, sw + padL + padR, fontSize * 1.55);
-              ctx.clip();
               ctx.shadowColor = accentHex;
               ctx.shadowBlur = Math.max(14, fontSize * 0.16);
-              ctx.fillStyle = '#FFFFFF';
+              const grad = ctx.createLinearGradient(0, baselineY - fontSize * 0.88, 0, baselineY + fontSize * 0.12);
+              grad.addColorStop(0, '#FFFFFF');
+              grad.addColorStop(0.55, '#DCEBFF');
+              grad.addColorStop(1, accentHex);
+              ctx.fillStyle = grad;
               ctx.fillText(item.word.text, wordX, baselineY);
-              ctx.restore();
 
               const uH = Math.max(3, fontSize * 0.048);
-              ctx.shadowColor = accentHex;
               ctx.shadowBlur = 12;
               ctx.fillStyle = '#FFFFFF';
-              drawRoundedRect(ctx, sx, baselineY + Math.max(6, fontSize * 0.1), sw, uH, uH * 0.5);
+              drawRoundedRect(ctx, wordX, baselineY + Math.max(6, fontSize * 0.1), textW, uH, uH * 0.5);
               ctx.fill();
               ctx.restore();
 
               hasFrontier = true;
-              fx = sx + sw * sState.progress;
+              fx = wordX + textW * wState.progress;
               fy = baselineY;
               lh = fontSize;
             } else {
-              ctx.save();
-              ctx.beginPath();
-              ctx.rect(sx - padL, baselineY - fontSize * 1.15, sw + padL + padR, fontSize * 1.55);
-              ctx.clip();
-              ctx.fillStyle = accentHex;
+              ctx.fillStyle =
+                wState.state === 'past' ? accentHex : `rgba(${lr}, ${lg}, ${lb}, 0.48)`;
               ctx.fillText(item.word.text, wordX, baselineY);
-              ctx.restore();
             }
-            sx += sw;
-          }
-        } else if (!isIntro && syncMode === 'word') {
-          if (wState.state === 'active') {
-            ctx.save();
-            ctx.fillStyle = `rgba(${lr}, ${lg}, ${lb}, 0.24)`;
-            drawRoundedRect(
-              ctx,
-              wordX - 6,
-              baselineY - fontSize * 0.88,
-              textW + 12,
-              fontSize * 1.06,
-              Math.max(8, fontSize * 0.11)
-            );
-            ctx.fill();
-
-            ctx.shadowColor = accentHex;
-            ctx.shadowBlur = Math.max(14, fontSize * 0.16);
-            ctx.fillStyle = accentHex;
-            ctx.fillText(item.word.text, wordX, baselineY);
-
-            // Crisp bright upper highlight pass for exact active word clarity
-            const grad = ctx.createLinearGradient(0, baselineY - fontSize * 0.88, 0, baselineY + fontSize * 0.12);
-            grad.addColorStop(0, '#FFFFFF');
-            grad.addColorStop(0.55, '#DCEBFF');
-            grad.addColorStop(1, accentHex);
-            ctx.fillStyle = grad;
-            ctx.fillText(item.word.text, wordX, baselineY);
-
-            const uH = Math.max(3, fontSize * 0.048);
-            ctx.shadowBlur = 12;
-            ctx.fillStyle = '#FFFFFF';
-            drawRoundedRect(ctx, wordX, baselineY + Math.max(6, fontSize * 0.1), textW, uH, uH * 0.5);
-            ctx.fill();
-            ctx.restore();
-
-            hasFrontier = true;
-            fx = wordX + textW * wState.progress;
-            fy = baselineY;
-            lh = fontSize;
           } else {
-            ctx.fillStyle =
-              wState.state === 'past' ? accentHex : `rgba(${lr}, ${lg}, ${lb}, 0.48)`;
+            ctx.fillStyle = isActWord || isIntro ? accentHex : `rgba(${lr}, ${lg}, ${lb}, 0.62)`;
             ctx.fillText(item.word.text, wordX, baselineY);
           }
-        } else {
-          // True line sync or intro
-          ctx.fillStyle = isActWord || isIntro ? accentHex : `rgba(${lr}, ${lg}, ${lb}, 0.62)`;
-          ctx.fillText(item.word.text, wordX, baselineY);
+
+          if (item.glyph) {
+            drawWordGlyph(
+              ctx,
+              item.glyph,
+              leftX + fontSize * 0.24,
+              drawY - fontSize * 0.02,
+              fontSize * 0.34,
+              accentHex,
+              '#040712'
+            );
+          }
         }
 
-        if (item.glyph) {
-          drawWordGlyph(
-            ctx,
-            item.glyph,
-            leftX + fontSize * 0.24,
-            drawY - fontSize * 0.02,
-            fontSize * 0.34,
-            accentHex,
-            '#040712'
-          );
-        }
+        ctx.restore();
+        this.clearLetterSpacing(ctx);
       }
-
-      ctx.restore();
-      this.clearLetterSpacing(ctx);
     }
 
     return { hasFrontier, fx, fy, lh };
