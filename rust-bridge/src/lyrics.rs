@@ -173,6 +173,94 @@ fn search_netease(agent: &ureq::Agent, query: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b == b'\r' || b == b'\n' || b == b' ' {
+            continue;
+        }
+        let v = b64_val(b)?;
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buf >> bits) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn fetch_kugou_lrc(agent: &ureq::Agent, title: &str, artist: &str, duration_ms: u64) -> Option<String> {
+    let kw = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{artist} - {title}")
+    };
+    let dur_str = duration_ms.max(1000).to_string();
+    let qs = query_encode(&[
+        ("ver", "1"),
+        ("man", "yes"),
+        ("client", "pc"),
+        ("keyword", &kw),
+        ("duration", &dur_str),
+        ("hash", ""),
+    ]);
+    let search_url = format!("https://lyrics.kugou.com/search?{qs}");
+    let data = fetch_json(agent, &search_url, None, DEFAULT_UA)?;
+    let best = data.get("candidates").and_then(Value::as_array)?.first()?;
+    let id = best.get("id").and_then(Value::as_str)?;
+    let key = best.get("accesskey").and_then(Value::as_str)?;
+    let dl_qs = query_encode(&[
+        ("ver", "1"),
+        ("client", "pc"),
+        ("id", id),
+        ("accesskey", key),
+        ("fmt", "lrc"),
+        ("charset", "utf8"),
+    ]);
+    let dl_url = format!("https://lyrics.kugou.com/download?{dl_qs}");
+    let dl_data = fetch_json(agent, &dl_url, None, DEFAULT_UA)?;
+    let b64 = dl_data.get("content").and_then(Value::as_str)?;
+    decode_base64_utf8(b64)
+}
+
+fn fetch_qq_music_lrc(agent: &ureq::Agent, title: &str, artist: &str) -> Option<String> {
+    let q = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} {artist}")
+    };
+    let qs = query_encode(&[("w", &q), ("format", "json"), ("p", "1"), ("n", "3")]);
+    let search_url = format!("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?{qs}");
+    let search_data = fetch_json(agent, &search_url, Some("https://y.qq.com/"), DEFAULT_UA)?;
+    let songmid = search_data
+        .get("data")
+        .and_then(|d| d.get("song"))
+        .and_then(|s| s.get("list"))
+        .and_then(Value::as_array)?
+        .first()?
+        .get("songmid")
+        .and_then(Value::as_str)?;
+    let lyr_qs = query_encode(&[("songmid", songmid), ("format", "json"), ("nobase64", "0")]);
+    let lyr_url = format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?{lyr_qs}");
+    let lyr_data = fetch_json(agent, &lyr_url, Some("https://y.qq.com/"), DEFAULT_UA)?;
+    let b64 = lyr_data.get("lyric").and_then(Value::as_str)?;
+    decode_base64_utf8(b64)
+}
+
 fn fetch_netease_lyrics(
     agent: &ureq::Agent,
     song_id: u64,
@@ -650,6 +738,9 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         )
     });
 
+    let qq_lrc = fetch_qq_music_lrc(agent, title, &resolved_artist);
+    let kugou_lrc = fetch_kugou_lrc(agent, title, &resolved_artist, resolved_dur);
+
     let has_lyricsfile_words = lrc_lyricsfile
         .as_deref()
         .map(|s| s.contains("words:"))
@@ -662,6 +753,10 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         .as_deref()
         .map(|s| s.contains('<') && s.contains('>'))
         .unwrap_or(false);
+    let has_qq_elrc = qq_lrc
+        .as_deref()
+        .map(|s| s.contains('<') && s.contains('>'))
+        .unwrap_or(false);
 
     let mut plain_final = lrc_plain;
     let mut source = if ne_yrc.is_some() {
@@ -669,17 +764,23 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
     } else if has_lyricsfile_words {
         "LRCLIB Lyricsfile"
     } else if ne_klyric.is_some() {
-        "NetEase KRC"
+        "NetEase KLyric"
     } else if has_elrc {
         "LRCLIB ELRC"
     } else if has_ne_elrc {
         "NetEase ELRC"
+    } else if has_qq_elrc {
+        "QQ Music ELRC"
     } else if lrc_synced.is_some() {
         "LRCLIB"
-    } else if lrc_lyricsfile.is_some() {
-        "LRCLIB Lyricsfile"
     } else if ne_lrc.is_some() {
         "NetEase LRC"
+    } else if qq_lrc.is_some() {
+        "QQ Music"
+    } else if kugou_lrc.is_some() {
+        "KuGou LRC"
+    } else if lrc_lyricsfile.is_some() {
+        "LRCLIB Lyricsfile"
     } else if plain_final.is_some() {
         "LRCLIB Plain"
     } else {
@@ -692,6 +793,8 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         && lrc_lyricsfile.is_none()
         && lrc_synced.is_none()
         && ne_lrc.is_none()
+        && qq_lrc.is_none()
+        && kugou_lrc.is_none()
         && plain_final.is_none()
     {
         return None;
@@ -705,6 +808,8 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         lrc_synced.clone()
     } else if has_ne_elrc {
         ne_lrc.clone()
+    } else if has_qq_elrc {
+        qq_lrc.clone()
     } else {
         None
     };
@@ -722,6 +827,8 @@ pub fn fetch_raw_lyrics(agent: &ureq::Agent, req: &FetchLyricsRequest) -> Option
         "lyricsfile": lrc_lyricsfile,
         "enhancedLrc": enhanced_lrc,
         "lrc": lrc_synced.or(ne_lrc),
+        "qqLrc": qq_lrc,
+        "kugouLrc": kugou_lrc,
         "plain": plain_final,
     }))
 }

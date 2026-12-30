@@ -10,7 +10,10 @@ export type WordGlyphKind =
   | 'note'
   | 'drop'
   | 'moon'
-  | 'sun';
+  | 'sun'
+  | 'bulb'
+  | 'arrowDown'
+  | 'arrowUp';
 
 export interface PosterWordBox {
   wordIndex: number;
@@ -94,7 +97,7 @@ export function matchWordGlyph(raw: string): WordGlyphKind | null {
   if (/^(fire|flame|flames|burn|burning|heat|ember|embers|ash|ashes|smoke|blaze|hot)$/.test(c)) {
     return 'flame';
   }
-  if (/^(star|stars|starlight|sky|skies|galaxy|constellation|shine|shining|bright|spark|sparks)$/.test(c)) {
+  if (/^(star|stars|starlight|sky|skies|galaxy|constellation|spark|sparks)$/.test(c)) {
     return 'star';
   }
   if (/^(song|songs|music|sing|singing|melody|sound|beat|beats|dance|dancing|radio|voice)$/.test(c)) {
@@ -106,7 +109,16 @@ export function matchWordGlyph(raw: string): WordGlyphKind | null {
   if (/^(moon|midnight|night|nights|dream|dreams|dreaming|sleep|dark|shadow|shadows)$/.test(c)) {
     return 'moon';
   }
-  if (/^(sun|sunlight|dawn|morning|gold|golden|glow|glowing|light|lights|day)$/.test(c)) {
+  if (/^(light|lights|bulb|lamp|lamps|neon|idea|ideas)$/.test(c)) {
+    return 'bulb';
+  }
+  if (/^(down|low|lower|fall|falling|fell|deep|deeper|sink|sinking|under|floor|ground|below|beneath)$/.test(c)) {
+    return 'arrowDown';
+  }
+  if (/^(up|rise|rising|high|higher|above|climb|lift|float|floating|fly|flying|soar|top)$/.test(c)) {
+    return 'arrowUp';
+  }
+  if (/^(sun|sunlight|dawn|morning|gold|golden|glow|glowing|day|shine|shining|bright)$/.test(c)) {
     return 'sun';
   }
   return null;
@@ -250,8 +262,9 @@ export function computeSquareWordLayout(
   // Calculate base target font sizes & editorial width ratios per word role
   const rowSpecs = rowsIndexed.map((items, rIdx) => {
     const hasHero = items.some((it) => it.role === 'hero');
-    const rowBaseSize =
-      hasHero
+    const rowBaseSize = allowBoxed
+      ? safeBox * (rowsIndexed.length >= 4 ? 0.145 : rowsIndexed.length === 3 ? 0.165 : 0.19)
+      : hasHero
         ? safeBox * (items.length === 1 ? 0.37 : 0.27)
         : items.length === 1
           ? safeBox * (items[0].role === 'small' ? 0.125 : items[0].role === 'boxed' ? 0.19 : 0.21)
@@ -263,7 +276,13 @@ export function computeSquareWordLayout(
       let italic = false;
       let scaleX = 1.0;
 
-      if (it.role === 'hero') {
+      if (allowBoxed) {
+        // Lens mode: uniform straight multi-line typography (no jagged size jumps)
+        mult = 1.0;
+        weight = it.role === 'hero' || it.role === 'boxed' ? 800 : 700;
+        italic = false;
+        scaleX = 1.0;
+      } else if (it.role === 'hero') {
         mult = items.length === 1 ? 1.2 : 1.16;
         weight = 900;
         scaleX = 1.04;
@@ -290,7 +309,7 @@ export function computeSquareWordLayout(
       }
 
       const rawFont = Math.max(18, rowBaseSize * mult);
-      const letterSpacing = rawFont >= 48 ? -rawFont * 0.038 : -rawFont * 0.018;
+      const letterSpacing = rawFont >= 48 ? -rawFont * 0.032 : -rawFont * 0.016;
       const rawW = measure(it.word.text, rawFont, weight, italic, letterSpacing) * scaleX;
       return { ...it, rawFont, weight, italic, scaleX, letterSpacing, rawW };
     });
@@ -308,9 +327,11 @@ export function computeSquareWordLayout(
           glyphExtra(s) * s.rawFont,
         0
       ) + Math.max(0, sized.length - 1) * gapRaw;
-    const targetMaxW = safeBox * 0.94;
+    const targetMaxW = safeBox * (allowBoxed ? 1.18 : 0.94);
     const fitH = totalRawW > targetMaxW ? targetMaxW / totalRawW : Math.min(1.18, (targetMaxW / Math.max(1, totalRawW)) * 0.88);
-    const scaleFactor = totalRawW > targetMaxW ? fitH : Math.min(1.06, Math.max(0.84, fitH));
+    const scaleFactor = allowBoxed
+      ? Math.min(1.0, totalRawW > targetMaxW ? targetMaxW / totalRawW : 1.0)
+      : totalRawW > targetMaxW ? fitH : Math.min(1.06, Math.max(0.84, fitH));
 
     const finalItems = sized.map((s) => {
       const fontSize = Math.max(16, s.rawFont * scaleFactor);
@@ -376,7 +397,7 @@ export function computeSquareWordLayout(
         return box;
       });
 
-      // Deterministic subtle editorial tilt (-3.4°..+3.4°) and 3D extrusion depth
+      // Lens mode: completely straight (0° rotation), uniform lining; Poster keeps subtle editorial tilt
       const seedAngle = Math.sin((line.index + 1) * 1.9 + item.idx * 2.7 + r.rIdx * 1.3);
       const sign = seedAngle >= 0 ? 1 : -1;
       const tiltMag =
@@ -387,15 +408,17 @@ export function computeSquareWordLayout(
             : item.role === 'small'
               ? Math.abs(seedAngle) * 0.018
               : 0.016 + Math.abs(seedAngle) * 0.028;
-      const rotationRad = Number((sign * tiltMag).toFixed(4));
+      const rotationRad = allowBoxed ? 0 : Number((sign * tiltMag).toFixed(4));
       const depth =
-        item.role === 'hero'
-          ? 1.0
-          : item.role === 'accent'
-            ? 0.8
-            : item.role === 'small'
-              ? 0.44
-              : 0.64;
+        allowBoxed
+          ? 0.72
+          : item.role === 'hero'
+            ? 1.0
+            : item.role === 'accent'
+              ? 0.8
+              : item.role === 'small'
+                ? 0.44
+                : 0.64;
 
       placed.push({
         wordIndex: item.idx,
@@ -600,9 +623,127 @@ export function computeCurvedLensLineLayout(
   return { words: placed, focusAnchorX, focusAnchorY };
 }
 
+export interface LensFlowSlot {
+  offsetYRatio: number; // vertical offset relative to focalFontSize (negative = above, positive = below)
+  scale: number; // smooth scale relative to focalFontSize (1.0 at center)
+  blurPx: number; // optical depth-of-field blur
+  opacity: number; // smooth fade curve
+  caOffset: number; // subtle chromatic aberration fringe on out-of-focus neighbors
+}
+
 /**
- * Plots words along a graceful constellation star path in exact singing order
- * (matching reference Image 3: `needle → the → Let → low → Turn → down → the → lights`).
+ * Selects a contiguous window of at most `maxVisible` words (default 6)
+ * centered around `focusGlobalIdx` with up to 2 past words above and 3 upcoming words below.
+ */
+export function selectLensWindowIndices(
+  totalWords: number,
+  focusGlobalIdx: number,
+  maxVisible = 6
+): { start: number; end: number } {
+  const cap = Math.max(1, Math.min(6, maxVisible));
+  if (totalWords <= cap) {
+    return { start: 0, end: totalWords };
+  }
+  const pastKeep = Math.min(2, Math.floor((cap - 1) / 2));
+  const clampedFocus = Math.max(0, Math.min(totalWords - 1, Math.round(focusGlobalIdx)));
+  let start = clampedFocus - pastKeep;
+  if (start < 0) start = 0;
+  let end = start + cap;
+  if (end > totalWords) {
+    end = totalWords;
+    start = Math.max(0, end - cap);
+  }
+  return { start, end };
+}
+
+/**
+ * Computes smooth vertical flow kinematics for the stacked Lens word stream.
+ * `delta` is (wordGlobalIndex - smoothScrollIndex): negative moves UP (past), positive enters from BELOW (upcoming).
+ */
+export function computeLensFlowSlot(delta: number, isIntro: boolean): LensFlowSlot {
+  const absD = Math.abs(delta);
+  // Smooth continuous scale curve: center word = 1.0x, ±1 ≈ 0.50x, ±2 ≈ 0.35x, ±3 ≈ 0.25x
+  const scale = Math.max(0.24, Math.min(1.0, 1 / (1 + Math.pow(absD, 1.18) * 0.98)));
+
+  // Non-linear monotonic vertical packing so ±1 neighbors hug the huge focal word cleanly without colliding
+  const sign = delta >= 0 ? 1 : -1;
+  const offsetYRatio =
+    sign *
+    (absD <= 1
+      ? absD * 0.96
+      : absD <= 2
+        ? 0.96 + (absD - 1) * 0.58
+        : 1.54 + (absD - 2) * 0.44);
+
+  if (isIntro) {
+    const blurPx = absD < 0.08 ? 0 : Math.min(4.2, absD * 1.45);
+    const opacity = Math.max(0.16, 0.92 - absD * 0.24);
+    return { offsetYRatio, scale, blurPx, opacity, caOffset: Math.min(1.6, blurPx * 0.25) };
+  }
+
+  const blurPx =
+    absD < 0.07
+      ? 0
+      : delta < 0
+        ? Math.min(5.6, 0.65 + (absD - 0.07) * 2.05)
+        : Math.min(7.2, 0.8 + (absD - 0.07) * 2.45);
+
+  const opacity =
+    absD < 0.07
+      ? 1.0
+      : Math.max(0, Math.min(0.95, 1.0 - Math.pow(absD / 3.05, 0.82) * 0.96));
+
+  const caOffset = blurPx >= 0.8 ? Math.min(2.6, blurPx * 0.36) : 0;
+  return { offsetYRatio, scale, blurPx, opacity, caOffset };
+}
+
+export interface ConstellationEdge {
+  from: number;
+  to: number;
+  isPrimary: boolean;
+}
+
+/**
+ * Computes both the singing-order primary constellation chain AND delicate
+ * secondary astronomical triangulation chords (matching Image 2 star-chart geometry).
+ */
+export function computeConstellationEdges(nodes: ConstellationWordNode[]): ConstellationEdge[] {
+  const edges: ConstellationEdge[] = [];
+  const n = nodes.length;
+  if (n < 2) return edges;
+
+  for (let i = 1; i < n; i++) {
+    edges.push({ from: i - 1, to: i, isPrimary: true });
+  }
+
+  // Add subtle non-adjacent triangle chords connecting nearby stars for crisp constellation geometry
+  const used = new Set<string>(edges.map((e) => `${e.from}-${e.to}`));
+  const candidates: { from: number; to: number; dist: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < Math.min(n, i + 4); j++) {
+      const dx = nodes[j].starX - nodes[i].starX;
+      const dy = nodes[j].starY - nodes[i].starY;
+      const dist = Math.hypot(dx, dy);
+      const key = `${i}-${j}`;
+      if (!used.has(key) && dist > 48) {
+        candidates.push({ from: i, to: j, dist });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist);
+  const maxSecondary = Math.min(4, Math.max(1, Math.floor(n / 2)));
+  const startOffset = n >= 5 ? 1 : 0; // skip anchor lead-in chord when possible so first star stays clean
+  for (let k = startOffset; k < candidates.length && edges.length < n - 1 + maxSecondary; k++) {
+    const c = candidates[k];
+    if (n >= 5 && c.from === 0) continue;
+    edges.push({ from: c.from, to: c.to, isPrimary: false });
+  }
+  return edges;
+}
+
+/**
+ * Plots words along an ascending astronomical constellation star path in exact singing order
+ * matching Image 2 (`needle` anchored lower-left → delicate rising cluster across the sky).
  */
 export function computeConstellationPath(
   line: LyricLine,
@@ -615,30 +756,48 @@ export function computeConstellationPath(
   if (n === 0) return [];
 
   const roles = assignWordRoles(words, false);
-  const marginX = width * 0.16;
+  const marginX = Math.max(76, width * 0.13);
   const spanX = Math.max(260, width - marginX * 2);
-  const centerY = height * 0.48;
-  const ampY = Math.min(height * 0.22, 165);
+  const baseMidY = height * 0.45;
+  const ampY = Math.min(height * 0.24, 185);
 
-  // Deterministic seed based on line index so each line forms a unique constellation
-  const seed = (line.index + 1) * 1.73;
+  // Deterministic seed based on line index so each line forms a unique star chart
+  const seed = (line.index + 1) * 1.41;
+
+  // Curated zigzag constellation offsets that resemble Image 2 while strictly preserving left-to-right singing order
+  const patternY = [0.68, 0.02, 0.44, -0.34, -0.10, -0.62, -0.72, -0.26, 0.14];
 
   return words.map((word, idx) => {
     const t = n === 1 ? 0.5 : idx / (n - 1);
-    const xBase = marginX + t * spanX;
-    // Graceful rising-then-curving astronomical silhouette
-    const curveY =
-      (0.5 - t) * ampY * 0.72 +
-      Math.sin(t * Math.PI * 2.1 + seed) * ampY * 0.62 +
-      (idx % 2 === 0 ? 1 : -1) * Math.min(34, ampY * 0.24);
+    // Gentle non-uniform horizontal spacing gives a dramatic isolated lead star like `needle`
+    const warpedT = n >= 4 ? Math.pow(t, 0.88) : t;
+    const xBase = marginX + warpedT * spanX;
 
-    const starX = Math.max(marginX * 0.85, Math.min(width - marginX * 0.85, xBase));
-    const starY = Math.max(height * 0.22, Math.min(height * 0.72, centerY + curveY));
+    const pIdx = idx % patternY.length;
+    const zigY =
+      n <= 3
+        ? (0.5 - t) * 0.55 + Math.sin(t * Math.PI * 1.5 + seed) * 0.25
+        : patternY[pIdx] * 0.82 + Math.sin(idx * 1.7 + seed) * 0.18;
+
+    const starX = Math.max(marginX * 0.9, Math.min(width - marginX * 0.9, xBase));
+    const starY = Math.max(height * 0.2, Math.min(height * 0.72, baseMidY + zigY * ampY));
+
+    const isFirst = idx === 0;
     const role = roles[idx] === 'hero' ? 'hero' : roles[idx] === 'small' ? 'small' : 'body';
-    const labelBelow = curveY >= -10;
-    const basePx = Math.max(18, Math.min(46, Math.min(width, height) * 0.042)) * manualScale;
+    const basePx = Math.max(20, Math.min(52, Math.min(width, height) * 0.044)) * manualScale;
     const fontSize =
-      role === 'hero' ? basePx * 1.48 : role === 'small' ? basePx * 0.76 : basePx * 0.96;
+      role === 'hero'
+        ? basePx * 1.62
+        : isFirst
+          ? basePx * 1.42
+          : role === 'small'
+            ? basePx * 0.74
+            : basePx * 0.94;
+
+    // Place labels cleanly below every star (matching Image 2 star-chart readability),
+    // with generous extra clearance beneath the reticle star
+    const labelBelow = true;
+    const starClearance = isFirst || role === 'hero' ? Math.max(46, fontSize * 0.95) : 16;
 
     return {
       wordIndex: idx,
@@ -648,10 +807,10 @@ export function computeConstellationPath(
       starX,
       starY,
       labelX: starX,
-      labelY: labelBelow ? starY + fontSize * 1.05 + 10 : starY - 16,
+      labelY: starY + starClearance + fontSize * 0.78,
       labelBelow,
       fontSize,
-      fontWeight: role === 'hero' ? 800 : role === 'small' ? 500 : 700,
+      fontWeight: role === 'hero' || isFirst ? 800 : role === 'small' ? 500 : 600,
     };
   });
 }

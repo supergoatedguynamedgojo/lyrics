@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseBestLyrics,
+  parseKrcLyrics,
   parseLrcLyrics,
   parseLyricsfileYaml,
   parsePlainLyrics,
@@ -18,12 +19,15 @@ import {
 import { harmonizeCoverRgb, deriveThemeFromTitle } from './coverPalette';
 import {
   assignWordRoles,
+  computeConstellationEdges,
   computeConstellationPath,
   computeCurvedLensLineLayout,
+  computeLensFlowSlot,
   computeSquareWordLayout,
   computeWordLensFocus,
   matchWordGlyph,
   partitionWordsIntoRows,
+  selectLensWindowIndices,
 } from './posterLayout';
 import { buildTrackFromRawLyrics, resolveTrackFromResponse } from './rawLyricsToTrack';
 import {
@@ -306,6 +310,10 @@ test('matchWordGlyph maps iconic lyric words and Lens mode assigns boxed anchor 
   assert.equal(matchWordGlyph('rain'), 'drop');
   assert.equal(matchWordGlyph('moon'), 'moon');
   assert.equal(matchWordGlyph('glow'), 'sun');
+  assert.equal(matchWordGlyph('lights'), 'bulb');
+  assert.equal(matchWordGlyph('down'), 'arrowDown');
+  assert.equal(matchWordGlyph('low'), 'arrowDown');
+  assert.equal(matchWordGlyph('rise'), 'arrowUp');
   assert.equal(matchWordGlyph('chair'), null);
 
   const parsed = parseLrcLyrics('[00:01.00]on time Stay', 8_000);
@@ -529,4 +537,151 @@ test('parseLyricsfileYaml handles word timings, syllable trailing spaces, quotes
   assert.equal(built.syncTier, 'word');
   assert.equal(built.source, 'LRCLIB Lyricsfile');
 });
+
+test('parseKrcLyrics parses KuGou syllable timings and buildTrackFromRawLyrics labels multi-API sources', () => {
+  const krc = [
+    '[1000,2400]<0,300,0>Mid<300,350,0>night <650,400,0>glow',
+    '[3800,2000]<0,450,0>Stay <450,550,0>close',
+  ].join('\n');
+
+  const parsed = parseKrcLyrics(krc, 20_000);
+  assert.ok(parsed);
+  assert.equal(parsed.syncTier, 'syllable');
+  assert.equal(parsed.isEstimatedTiming, false);
+  assert.equal(parsed.lines.length, 2);
+  assert.equal(parsed.lines[0].words[0].text, 'Midnight');
+  assert.equal(parsed.lines[0].words[0].syllables.length, 2);
+  assert.equal(parsed.lines[0].words[0].syllables[0].startMs, 1000);
+  assert.equal(parsed.lines[0].words[0].syllables[1].startMs, 1300);
+
+  // KRC beats standard LRC & QQ LRC
+  const best = parseBestLyrics({
+    krc,
+    qqLrc: '[00:01.00]Midnight glow\n[00:03.80]Stay close',
+    lrc: '[00:01.00]Midnight glow\n[00:03.80]Stay close',
+  });
+  assert.equal(best.syncTier, 'syllable');
+
+  const builtKrc = buildTrackFromRawLyrics({
+    title: 'Midnight Glow',
+    artist: 'Test Artist',
+    durationMs: 20_000,
+    krc,
+  });
+  assert.ok(builtKrc);
+  assert.equal(builtKrc.syncTier, 'syllable');
+  assert.equal(builtKrc.source, 'KuGou KRC');
+
+  const builtQq = buildTrackFromRawLyrics({
+    title: 'Midnight Glow',
+    artist: 'Test Artist',
+    durationMs: 20_000,
+    qqLrc: '[00:01.00]Midnight glow\n[00:03.80]Stay close',
+  });
+  assert.ok(builtQq);
+  assert.equal(builtQq.syncTier, 'line');
+  assert.equal(builtQq.source, 'QQ Music');
+});
+
+test('computeSquareWordLayout Lens mode produces straight uniform rows with zero per-word rotation', () => {
+  const parsed = parseLrcLyrics('[00:01.00]Dancing under bright electric midnight skies', 12_000);
+  assert.ok(parsed);
+  const layout = computeSquareWordLayout(
+    parsed.lines[0],
+    720,
+    450,
+    520,
+    true,
+    1,
+    (text, fontSize) => text.length * fontSize * 0.54
+  );
+
+  assert.equal(layout.words.length, parsed.lines[0].words.length);
+  const byRow = new Map<number, typeof layout.words>();
+  for (const w of layout.words) {
+    assert.equal(w.rotationRad, 0, `Expected 0 rotation in Lens mode for "${w.text}"`);
+    assert.equal(w.scaleX, 1, `Expected uniform scaleX in Lens mode for "${w.text}"`);
+    const list = byRow.get(w.row) ?? [];
+    list.push(w);
+    byRow.set(w.row, list);
+  }
+  for (const [row, words] of byRow.entries()) {
+    const baseY = words[0].y;
+    const baseFont = words[0].fontSize;
+    for (const w of words) {
+      assert.ok(Math.abs(w.y - baseY) < 0.01, `Row ${row} baseline mismatch: ${w.y} vs ${baseY}`);
+      assert.ok(
+        Math.abs(w.fontSize - baseFont) < 0.01,
+        `Row ${row} fontSize mismatch: ${w.fontSize} vs ${baseFont}`
+      );
+    }
+  }
+});
+
+test('computeSyllableState and computeWordState use exact [startMs, endMs) boundaries with zero dead frame', () => {
+  const s0 = { startMs: 1000, endMs: 1300 };
+  const s1 = { startMs: 1300, endMs: 1650 };
+
+  assert.equal(computeSyllableState(s0, 999).state, 'upcoming');
+  assert.equal(computeSyllableState(s0, 1000).state, 'active');
+  assert.equal(computeSyllableState(s0, 1300).state, 'past');
+  assert.equal(computeSyllableState(s1, 1300).state, 'active');
+  assert.equal(computeSyllableState(s1, 1650).state, 'past');
+
+  assert.equal(computeWordState({ startMs: 2000, endMs: 2600 }, 2000).state, 'active');
+  assert.equal(computeWordState({ startMs: 2000, endMs: 2600 }, 2600).state, 'past');
+});
+
+test('selectLensWindowIndices caps visible Lens words at 6 and slides cleanly', () => {
+  const start = selectLensWindowIndices(20, 0, 6);
+  assert.equal(start.end - start.start, 6);
+  assert.equal(start.start, 0);
+
+  const mid = selectLensWindowIndices(20, 10, 6);
+  assert.equal(mid.end - mid.start, 6);
+  assert.equal(mid.start, 8); // 2 past + active + 3 upcoming
+
+  const end = selectLensWindowIndices(20, 19, 6);
+  assert.equal(end.end - end.start, 6);
+  assert.equal(end.end, 20);
+
+  const short = selectLensWindowIndices(4, 1, 6);
+  assert.deepEqual(short, { start: 0, end: 4 });
+});
+
+test('computeLensFlowSlot flows monotonically upward with sharp center focus and blurred neighbors', () => {
+  const prev2 = computeLensFlowSlot(-2, false);
+  const prev1 = computeLensFlowSlot(-1, false);
+  const center = computeLensFlowSlot(0, false);
+  const next1 = computeLensFlowSlot(1, false);
+  const next2 = computeLensFlowSlot(2, false);
+
+  assert.equal(center.blurPx, 0);
+  assert.equal(center.opacity, 1);
+  assert.equal(center.scale, 1);
+  assert.ok(prev2.offsetYRatio < prev1.offsetYRatio);
+  assert.ok(prev1.offsetYRatio < center.offsetYRatio);
+  assert.ok(center.offsetYRatio < next1.offsetYRatio);
+  assert.ok(next1.offsetYRatio < next2.offsetYRatio);
+  assert.ok(prev1.blurPx > 0 && next1.blurPx > 0);
+  assert.ok(prev1.scale < 0.65 && next1.scale < 0.65);
+  assert.ok(next2.caOffset > 0);
+});
+
+test('computeConstellationEdges connects primary singing chain plus secondary triangle chords', () => {
+  const parsed = parseLrcLyrics('[00:01.00]needle the Let low Turn down the lights', 10_000);
+  assert.ok(parsed);
+  const nodes = computeConstellationPath(parsed.lines[0], 1440, 900, 1);
+  const edges = computeConstellationEdges(nodes);
+  const primary = edges.filter((e) => e.isPrimary);
+  const secondary = edges.filter((e) => !e.isPrimary);
+
+  assert.equal(primary.length, nodes.length - 1);
+  assert.ok(secondary.length >= 1, 'Expected secondary astronomical triangle chords');
+  for (const e of edges) {
+    assert.ok(e.from >= 0 && e.from < nodes.length);
+    assert.ok(e.to >= 0 && e.to < nodes.length);
+  }
+});
+
 

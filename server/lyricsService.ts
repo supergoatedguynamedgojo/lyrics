@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib';
 import type { SearchResultItem, SongTrack } from '../src/types/lyrics';
 import { parseBestLyrics } from '../src/utils/lyricsParser';
 import { analyzeSongStructure, classifyLyricMood } from '../src/utils/lyricAnalyzer';
@@ -169,6 +170,118 @@ async function searchNetEase(query: string): Promise<NetEaseSong[]> {
   }).toString()}`;
   const data = await safeFetchJson<{ result?: { songs?: NetEaseSong[] } }>(url, NETEASE_HEADERS);
   return Array.isArray(data?.result?.songs) ? data.result.songs : [];
+}
+
+const KUGOU_KRC_KEY = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
+
+function decodeKugouKrc(b64: string): string | null {
+  try {
+    const raw = Buffer.from(b64, 'base64');
+    if (raw.length <= 4) return null;
+    // Strip 4-byte "krc1" header if present
+    const body =
+      raw[0] === 0x6b && raw[1] === 0x72 && raw[2] === 0x63 && raw[3] === 0x31
+        ? raw.subarray(4)
+        : raw;
+    const xored = Buffer.allocUnsafe(body.length);
+    for (let i = 0; i < body.length; i++) {
+      xored[i] = body[i] ^ KUGOU_KRC_KEY[i & 15];
+    }
+    const text = inflateSync(xored).toString('utf8');
+    return text.trim().length > 10 ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchKuGouLyrics(
+  title: string,
+  artist: string,
+  durationMs: number
+): Promise<{ krc?: string | null; lrc?: string | null }> {
+  try {
+    const kw = artist ? `${artist} - ${title}` : title;
+    const searchUrl = `https://lyrics.kugou.com/search?${new URLSearchParams({
+      ver: '1',
+      man: 'yes',
+      client: 'pc',
+      keyword: kw,
+      duration: String(Math.max(1000, Math.round(durationMs))),
+      hash: '',
+    }).toString()}`;
+    const data = await safeFetchJson<{
+      candidates?: { id?: string; accesskey?: string; duration?: number }[];
+    }>(searchUrl, DEFAULT_HEADERS, 4800, 0);
+    const best = data?.candidates?.[0];
+    if (!best?.id || !best?.accesskey) return {};
+
+    // Try KRC (syllable-synced) first
+    const krcUrl = `https://lyrics.kugou.com/download?${new URLSearchParams({
+      ver: '1',
+      client: 'pc',
+      id: best.id,
+      accesskey: best.accesskey,
+      fmt: 'krc',
+      charset: 'utf8',
+    }).toString()}`;
+    const krcData = await safeFetchJson<{ content?: string }>(krcUrl, DEFAULT_HEADERS, 4800, 0);
+    const decodedKrc = krcData?.content ? decodeKugouKrc(krcData.content) : null;
+    if (decodedKrc) return { krc: decodedKrc };
+
+    // Fallback to KuGou plain LRC
+    const lrcUrl = `https://lyrics.kugou.com/download?${new URLSearchParams({
+      ver: '1',
+      client: 'pc',
+      id: best.id,
+      accesskey: best.accesskey,
+      fmt: 'lrc',
+      charset: 'utf8',
+    }).toString()}`;
+    const lrcData = await safeFetchJson<{ content?: string }>(lrcUrl, DEFAULT_HEADERS, 4500, 0);
+    if (lrcData?.content) {
+      const lrcText = Buffer.from(lrcData.content, 'base64').toString('utf8').trim();
+      return { lrc: lrcText || null };
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+async function fetchQqMusicLyrics(
+  title: string,
+  artist: string
+): Promise<{ lrc?: string | null }> {
+  try {
+    const query = artist ? `${title} ${artist}` : title;
+    const qqHeaders = {
+      ...DEFAULT_HEADERS,
+      Referer: 'https://y.qq.com/',
+    };
+    const searchUrl = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?${new URLSearchParams({
+      w: query,
+      format: 'json',
+      p: '1',
+      n: '3',
+    }).toString()}`;
+    const searchRes = await safeFetchJson<{
+      data?: { song?: { list?: { songmid?: string; songname?: string }[] } };
+    }>(searchUrl, qqHeaders, 4500, 0);
+    const songmid = searchRes?.data?.song?.list?.[0]?.songmid;
+    if (!songmid) return {};
+
+    const lyricUrl = `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?${new URLSearchParams({
+      songmid,
+      format: 'json',
+      nobase64: '0',
+    }).toString()}`;
+    const lyricRes = await safeFetchJson<{ lyric?: string }>(lyricUrl, qqHeaders, 4500, 0);
+    if (!lyricRes?.lyric) return {};
+    const decoded = Buffer.from(lyricRes.lyric, 'base64').toString('utf8').trim();
+    return { lrc: decoded || null };
+  } catch {
+    return {};
+  }
 }
 
 async function fetchNetEaseLyrics(songId: number): Promise<{
@@ -407,12 +520,13 @@ export async function fetchBestSongLyrics(input: {
   const previewUrl =
     isSafeHttpsUrl(input.previewUrl) ?? isSafeHttpsUrl(itunesBest?.previewUrl);
 
-  // Try NetEase syllable/word-level lyrics first (matching song name roughly)
-  let neteaseLyrics: { yrc?: string | null; lrc?: string | null; klyric?: string | null } = {};
+  // Query NetEase, KuGou (KRC syllable sync), QQ Music, LRCLIB (v2/v1), and iTunes metadata in parallel!
   const bestNetEaseId = input.neteaseId ?? neteaseList[0]?.id;
-  if (bestNetEaseId) {
-    neteaseLyrics = await fetchNetEaseLyrics(bestNetEaseId);
-  }
+  const [neteaseLyrics, kugouLyrics, qqLyrics] = await Promise.all([
+    bestNetEaseId ? fetchNetEaseLyrics(bestNetEaseId) : Promise.resolve<{ yrc?: string | null; lrc?: string | null; klyric?: string | null }>({}),
+    fetchKuGouLyrics(title, resolvedArtist, resolvedDurationMs),
+    fetchQqMusicLyrics(title, resolvedArtist),
+  ]);
 
   const lrcHasEnhanced = Boolean(
     lrcRecord?.syncedLyrics && /<\d{1,2}:\d{2}/.test(lrcRecord.syncedLyrics)
@@ -420,26 +534,34 @@ export async function fetchBestSongLyrics(input: {
   const neLrcHasEnhanced = Boolean(
     neteaseLyrics.lrc && /<\d{1,2}:\d{2}/.test(neteaseLyrics.lrc)
   );
+  const qqLrcHasEnhanced = Boolean(
+    qqLyrics.lrc && /<\d{1,2}:\d{2}/.test(qqLyrics.lrc)
+  );
 
-  // Strict priority waterfall:
-  // 1) True syllable sync (NetEase YRC / KLyric / Enhanced LRC)
-  // 2) Word sync (single-word YRC / KLyric / Enhanced LRC)
-  // 3) Line sync (LRCLIB standard LRC / NetEase LRC)
-  // 4) Plain lyrics (LRCLIB / Lyrics.ovh)
+  // Strict priority waterfall across EVERY provider:
+  // 1) True syllable sync (NetEase YRC / KuGou KRC / NetEase KLyric / Lyricsfile w/ syllables / ELRC w/ syllables)
+  // 2) Word sync (Lyricsfile words / word-only YRC/KRC/KLyric / ELRC words)
+  // 3) Line sync (LRCLIB / NetEase / QQ Music / KuGou)
+  // 4) Plain lyrics (LRCLIB / NetEase / Lyrics.ovh)
   const enhancedCandidate = lrcHasEnhanced
     ? lrcRecord?.syncedLyrics
     : neLrcHasEnhanced
       ? neteaseLyrics.lrc
-      : null;
+      : qqLrcHasEnhanced
+        ? qqLyrics.lrc
+        : null;
 
   let pickedSource = '';
   let parsed = parseBestLyrics(
     {
       yrc: neteaseLyrics.yrc,
+      krc: kugouLyrics.krc,
       lyricsfile: lrcRecord?.lyricsfile,
       klyric: neteaseLyrics.klyric,
       enhancedLrc: enhancedCandidate,
       lrc: lrcRecord?.syncedLyrics ?? neteaseLyrics.lrc,
+      qqLrc: qqLyrics.lrc,
+      kugouLrc: kugouLyrics.lrc,
       plain: lrcRecord?.plainLyrics,
     },
     resolvedDurationMs
@@ -448,24 +570,34 @@ export async function fetchBestSongLyrics(input: {
   if (parsed.syncTier === 'syllable' || parsed.syncTier === 'word') {
     if (neteaseLyrics.yrc && parseBestLyrics({ yrc: neteaseLyrics.yrc }, resolvedDurationMs).syncTier === parsed.syncTier) {
       pickedSource = 'NetEase YRC';
+    } else if (kugouLyrics.krc && parseBestLyrics({ krc: kugouLyrics.krc }, resolvedDurationMs).syncTier === parsed.syncTier) {
+      pickedSource = 'KuGou KRC';
     } else if (
       lrcRecord?.lyricsfile &&
       parseBestLyrics({ lyricsfile: lrcRecord.lyricsfile }, resolvedDurationMs).syncTier === parsed.syncTier
     ) {
       pickedSource = 'LRCLIB Lyricsfile';
     } else if (neteaseLyrics.klyric && parseBestLyrics({ klyric: neteaseLyrics.klyric }, resolvedDurationMs).syncTier === parsed.syncTier) {
-      pickedSource = 'NetEase KRC';
+      pickedSource = 'NetEase KLyric';
     } else if (lrcHasEnhanced) {
       pickedSource = 'LRCLIB ELRC';
-    } else {
+    } else if (neLrcHasEnhanced) {
       pickedSource = 'NetEase ELRC';
+    } else {
+      pickedSource = 'QQ Music ELRC';
     }
-  } else if (lrcRecord?.syncedLyrics && parsed.syncTier === 'line') {
-    pickedSource = 'LRCLIB';
-  } else if (lrcRecord?.lyricsfile && parsed.syncTier === 'line') {
-    pickedSource = 'LRCLIB Lyricsfile';
-  } else if (neteaseLyrics.lrc && parsed.syncTier === 'line') {
-    pickedSource = 'NetEase LRC';
+  } else if (parsed.syncTier === 'line') {
+    if (lrcRecord?.syncedLyrics) {
+      pickedSource = 'LRCLIB';
+    } else if (neteaseLyrics.lrc) {
+      pickedSource = 'NetEase LRC';
+    } else if (qqLyrics.lrc) {
+      pickedSource = 'QQ Music';
+    } else if (kugouLyrics.lrc) {
+      pickedSource = 'KuGou LRC';
+    } else {
+      pickedSource = 'LRCLIB Lyricsfile';
+    }
   } else if (parsed.lines.length >= 2) {
     pickedSource = lrcRecord?.plainLyrics ? 'LRCLIB Plain' : 'NetEase Plain';
   } else {

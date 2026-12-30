@@ -782,6 +782,97 @@ export function parseLyricsfileYaml(
   };
 }
 
+/**
+ * Parses KuGou KRC syllable-synced format (after base64 + XOR + zlib inflate):
+ * [12340,3420]<0,220,0>Hel<220,260,0>lo <480,400,0>world
+ */
+export function parseKrcLyrics(raw: string, fallbackDurationMs = 180_000): ParsedLyricResult | null {
+  const lineRegex = /^\[(\d+),(\d+)\](.+)$/;
+  const tokenRegex = /<(\d+),(\d+),\d+>([^<]*)/g;
+  const parsedLines: LyricLine[] = [];
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^\[[a-zA-Z]+:.*\]$/.test(trimmed)) continue;
+    const match = trimmed.match(lineRegex);
+    if (!match) continue;
+    const lineStart = parseInt(match[1], 10);
+    const lineDur = parseInt(match[2], 10);
+    const body = match[3];
+
+    const rawTokens: { text: string; startMs: number; endMs: number }[] = [];
+    let tMatch: RegExpExecArray | null;
+    tokenRegex.lastIndex = 0;
+    while ((tMatch = tokenRegex.exec(body)) !== null) {
+      const off = parseInt(tMatch[1], 10);
+      const dur = Math.max(40, parseInt(tMatch[2], 10));
+      const txt = tMatch[3];
+      if (!txt) continue;
+      rawTokens.push({ text: txt, startMs: lineStart + off, endMs: lineStart + off + dur });
+    }
+    if (rawTokens.length === 0) continue;
+
+    const words: LyricWord[] = [];
+    let curSylls: LyricSyllable[] = [];
+    let curText = '';
+
+    const flush = () => {
+      const clean = curText.trim();
+      if (!clean || curSylls.length === 0) {
+        curSylls = [];
+        curText = '';
+        return;
+      }
+      words.push({
+        text: clean,
+        startMs: curSylls[0].startMs,
+        endMs: curSylls[curSylls.length - 1].endMs,
+        syllables: curSylls.map((s) => ({ ...s, text: s.text.replace(/\s+/g, '') })).filter((s) => s.text),
+      });
+      curSylls = [];
+      curText = '';
+    };
+
+    for (const tok of rawTokens) {
+      const startsSpace = /^\s/.test(tok.text);
+      const endsSpace = /\s$/.test(tok.text);
+      if (startsSpace && curSylls.length > 0) flush();
+      const cleaned = tok.text.trim();
+      if (cleaned) {
+        curSylls.push({ text: cleaned, startMs: tok.startMs, endMs: tok.endMs });
+        curText += tok.text;
+      }
+      if (endsSpace) flush();
+    }
+    flush();
+
+    const text = words.map((w) => w.text).join(' ').trim();
+    if (!text) continue;
+    if (/^(作词|作曲|编曲|制作人|Lyricist|Composer|Arranger)\s*[:：]/i.test(text)) continue;
+
+    parsedLines.push({
+      index: parsedLines.length,
+      text,
+      startMs: lineStart,
+      endMs: Math.max(lineStart + lineDur, words[words.length - 1]?.endMs ?? lineStart + 2500),
+      words,
+      energy: 0.5,
+    });
+  }
+
+  if (parsedLines.length < 2) return null;
+  const lastEnd = parsedLines[parsedLines.length - 1].endMs;
+  const hasMultipleSyllables = parsedLines.some((l) => l.words.some((w) => w.syllables.length > 1));
+
+  return {
+    lines: parsedLines,
+    syncTier: hasMultipleSyllables ? 'syllable' : 'word',
+    isEstimatedTiming: false,
+    durationMs: Math.max(fallbackDurationMs, lastEnd + 4000),
+    offsetMs: 0,
+  };
+}
+
 const TIER_SCORE: Record<SyncTier, number> = {
   syllable: 3,
   word: 2,
@@ -792,16 +883,19 @@ const TIER_SCORE: Record<SyncTier, number> = {
 /**
  * Smart multi-format parser enforcing strict priority:
  * syllable-synced -> word-synced -> line-synced -> plain.
- * Evaluates all supplied candidates so e.g. a syllable-synced ELRC or
- * word-synced Lyricsfile YAML beats a line-synced LRC rather than stopping early.
+ * Evaluates all supplied candidates across every provider so e.g. KuGou KRC or
+ * syllable-synced ELRC beats a word-only YRC or line-synced LRC.
  */
 export function parseBestLyrics(
   sources: {
     yrc?: string | null;
+    krc?: string | null;
     klyric?: string | null;
     lyricsfile?: string | null;
     enhancedLrc?: string | null;
     lrc?: string | null;
+    qqLrc?: string | null;
+    kugouLrc?: string | null;
     plain?: string | null;
   },
   durationMs = 180_000
@@ -811,31 +905,49 @@ export function parseBestLyrics(
   if (sources.yrc) {
     const yrcParsed = parseYrcLyrics(sources.yrc, durationMs);
     if (yrcParsed && yrcParsed.lines.length >= 2) {
-      candidates.push({ result: yrcParsed, pref: 5 });
+      candidates.push({ result: yrcParsed, pref: 8 });
+    }
+  }
+  if (sources.krc) {
+    const krcParsed = parseKrcLyrics(sources.krc, durationMs);
+    if (krcParsed && krcParsed.lines.length >= 2) {
+      candidates.push({ result: krcParsed, pref: 7 });
     }
   }
   if (sources.lyricsfile) {
     const yamlParsed = parseLyricsfileYaml(sources.lyricsfile, durationMs);
     if (yamlParsed && yamlParsed.lines.length >= 2) {
-      candidates.push({ result: yamlParsed, pref: 4 });
+      candidates.push({ result: yamlParsed, pref: 6 });
     }
   }
   if (sources.klyric) {
     const kParsed = parseYrcLyrics(sources.klyric, durationMs);
     if (kParsed && kParsed.lines.length >= 2) {
-      candidates.push({ result: kParsed, pref: 3 });
+      candidates.push({ result: kParsed, pref: 5 });
     }
   }
   if (sources.enhancedLrc) {
     const elrc = parseLrcLyrics(sources.enhancedLrc, durationMs);
     if (elrc && elrc.lines.length >= 2) {
-      candidates.push({ result: elrc, pref: 2 });
+      candidates.push({ result: elrc, pref: 4 });
     }
   }
   if (sources.lrc) {
     const lrc = parseLrcLyrics(sources.lrc, durationMs);
     if (lrc && lrc.lines.length >= 2) {
-      candidates.push({ result: lrc, pref: 1 });
+      candidates.push({ result: lrc, pref: 3 });
+    }
+  }
+  if (sources.qqLrc) {
+    const qq = parseLrcLyrics(sources.qqLrc, durationMs);
+    if (qq && qq.lines.length >= 2) {
+      candidates.push({ result: qq, pref: 2 });
+    }
+  }
+  if (sources.kugouLrc) {
+    const kg = parseLrcLyrics(sources.kugouLrc, durationMs);
+    if (kg && kg.lines.length >= 2) {
+      candidates.push({ result: kg, pref: 1 });
     }
   }
 

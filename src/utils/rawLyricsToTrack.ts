@@ -11,10 +11,13 @@ export interface RawLyricsPayload {
   previewUrl?: string;
   source?: string;
   yrc?: string | null;
+  krc?: string | null;
   klyric?: string | null;
   lyricsfile?: string | null;
   enhancedLrc?: string | null;
   lrc?: string | null;
+  qqLrc?: string | null;
+  kugouLrc?: string | null;
   plain?: string | null;
 }
 
@@ -32,10 +35,13 @@ export function buildTrackFromRawLyrics(raw: RawLyricsPayload): SongTrack | null
   const parsed = parseBestLyrics(
     {
       yrc: raw.yrc ?? null,
+      krc: raw.krc ?? null,
       klyric: raw.klyric ?? null,
       lyricsfile: raw.lyricsfile ?? null,
       enhancedLrc: raw.enhancedLrc ?? null,
       lrc: raw.lrc ?? null,
+      qqLrc: raw.qqLrc ?? null,
+      kugouLrc: raw.kugouLrc ?? null,
       plain: raw.plain ?? null,
     },
     durationMs
@@ -51,6 +57,8 @@ export function buildTrackFromRawLyrics(raw: RawLyricsPayload): SongTrack | null
     if (parsed.syncTier === 'syllable' || parsed.syncTier === 'word') {
       if (raw.yrc && parseBestLyrics({ yrc: raw.yrc }, durationMs).syncTier === parsed.syncTier) {
         source = 'NetEase YRC';
+      } else if (raw.krc && parseBestLyrics({ krc: raw.krc }, durationMs).syncTier === parsed.syncTier) {
+        source = 'KuGou KRC';
       } else if (
         raw.lyricsfile &&
         parseBestLyrics({ lyricsfile: raw.lyricsfile }, durationMs).syncTier === parsed.syncTier
@@ -60,14 +68,24 @@ export function buildTrackFromRawLyrics(raw: RawLyricsPayload): SongTrack | null
         raw.klyric &&
         parseBestLyrics({ klyric: raw.klyric }, durationMs).syncTier === parsed.syncTier
       ) {
-        source = 'NetEase KRC';
+        source = 'NetEase KLyric';
       } else if (raw.enhancedLrc) {
-        source = 'LRCLIB ELRC';
+        source = 'ELRC Word/Syllable';
+      } else if (raw.qqLrc && parseBestLyrics({ qqLrc: raw.qqLrc }, durationMs).syncTier === parsed.syncTier) {
+        source = 'QQ Music';
       } else {
         source = 'NetEase YRC';
       }
     } else if (parsed.syncTier === 'line') {
-      source = raw.lyricsfile && !raw.lrc ? 'LRCLIB Lyricsfile' : raw.lrc ? 'LRCLIB' : 'LRCLIB Lyricsfile';
+      source = raw.lrc
+        ? 'LRCLIB'
+        : raw.qqLrc
+          ? 'QQ Music'
+          : raw.kugouLrc
+            ? 'KuGou LRC'
+            : raw.lyricsfile
+              ? 'LRCLIB Lyricsfile'
+              : 'Synced LRC';
     } else {
       source = 'Plain Lyrics';
     }

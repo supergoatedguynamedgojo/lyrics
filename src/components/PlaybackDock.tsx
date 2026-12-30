@@ -157,6 +157,12 @@ export function PlaybackDock({
                 <span className="truncate">{track ? track.artist : 'Send a song via bridge'}</span>
                 <span aria-hidden="true">·</span>
                 <span className="shrink-0" style={{ color: 'var(--lf-accent)' }}>{syncText}</span>
+                {track?.source && (
+                  <>
+                    <span aria-hidden="true" className="hidden sm:inline">·</span>
+                    <span className="hidden sm:inline text-slate-400 truncate">{track.source}</span>
+                  </>
+                )}
                 {track && (
                   <>
                     <span aria-hidden="true" className="hidden lg:inline">·</span>

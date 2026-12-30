@@ -132,10 +132,13 @@ export interface LiveBridgePayload {
     previewUrl?: string;
     source?: string;
     yrc?: string | null;
+    krc?: string | null;
     klyric?: string | null;
     lyricsfile?: string | null;
     enhancedLrc?: string | null;
     lrc?: string | null;
+    qqLrc?: string | null;
+    kugouLrc?: string | null;
     plain?: string | null;
   } | null;
   error?: string | null;

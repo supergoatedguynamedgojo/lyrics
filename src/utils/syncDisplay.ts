@@ -52,7 +52,7 @@ export function computeTimingState(
   if (adjustedMs >= endMs) {
     return { state: 'past', progress: 1, pulse: 0 };
   }
-  if (adjustedMs <= startMs) {
+  if (adjustedMs < startMs) {
     return { state: 'upcoming', progress: 0, pulse: 0 };
   }
   const progress = Math.max(0, Math.min(1, (adjustedMs - startMs) / dur));

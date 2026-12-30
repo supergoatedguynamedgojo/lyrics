@@ -397,9 +397,9 @@ export function LiveBridgePanel({
         <p className="text-xs text-slate-400 leading-relaxed">
           Put the unzipped <code className="text-slate-200">site\</code> folder beside{' '}
           <code className="text-slate-200">lyricframe-bridge.exe</code>, run it in PowerShell, and
-          open <code className="text-slate-200">http://127.0.0.1:3000</code>. Rust serves the site,
-          hosts the 2-way WebSocket, proxies lyrics/artwork (including LRCLIB v2 &amp; Lyricsfile),
-          and watches your media player.
+          open <code className="text-slate-200">http://127.0.0.1:3000</code>. Queries NetEase YRC,
+          KuGou KRC, QQ Music, LRCLIB v2/Lyricsfile, and Lyrics.ovh with strict{' '}
+          <span className="text-slate-200">syllable &gt; word &gt; line</span> priority.
         </p>
 
         <div className="rounded-xl bg-black/55 border border-white/10 p-3 font-mono text-[11px] text-neutral-200 flex items-center justify-between gap-2">
@@ -414,16 +414,24 @@ export function LiveBridgePanel({
           </button>
         </div>
 
-        <div className="text-[11px] text-neutral-400 space-y-1.5 leading-relaxed">
-          <div>Or connect to this hosted preview instead:</div>
-          <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
-            {remoteCommand}
-          </pre>
-          <div>Cross-compile for Windows (.exe):</div>
-          <pre className="rounded-xl bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
-            {crossCompileCmd}
-          </pre>
-        </div>
+        <details className="group rounded-xl bg-white/[0.02] border border-white/8 px-3 py-2">
+          <summary className="cursor-pointer select-none text-[11px] font-medium text-neutral-300 hover:text-white list-none flex items-center justify-between">
+            <span>Remote connect &amp; Windows build commands</span>
+            <span className="text-neutral-500 group-open:rotate-180 transition-transform text-[10px]">
+              ▾
+            </span>
+          </summary>
+          <div className="mt-2.5 text-[11px] text-neutral-400 space-y-1.5 leading-relaxed">
+            <div>Connect to this hosted preview instead:</div>
+            <pre className="rounded-lg bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
+              {remoteCommand}
+            </pre>
+            <div>Cross-compile for Windows (.exe):</div>
+            <pre className="rounded-lg bg-black/45 border border-white/8 p-2.5 overflow-x-auto font-mono text-[10.5px] text-neutral-300">
+              {crossCompileCmd}
+            </pre>
+          </div>
+        </details>
       </section>
 
       {/* Quick Mode Picker */}
